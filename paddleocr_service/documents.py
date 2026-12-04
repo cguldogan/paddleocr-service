@@ -38,6 +38,18 @@ def parse_pages(spec: str | None, count: int) -> list[int]:
     return out
 
 
+def format_pages(nums: list[int]) -> str:
+    """[1, 2, 3, 5, 7, 8] -> '1-3,5,7-8'."""
+    parts, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        parts.append(str(nums[i]) if i == j else f"{nums[i]}-{nums[j]}")
+        i = j + 1
+    return ",".join(parts)
+
+
 def _is_pdf(data: bytes, name: str) -> bool:
     return data[:5] == b"%PDF-" or name.lower().endswith(".pdf")
 
@@ -104,8 +116,11 @@ def load_pages(
     pages: str | None = None,
     max_pages: int | None = None,
     crop: list[float] | None = None,
-) -> tuple[int, list[Page]]:
-    """Return (total_pages, [Page, ...]) for the selected pages.
+) -> tuple[int, list[Page], list[int]]:
+    """Return (total_pages, [Page, ...], remaining) for the selected pages.
+
+    With more pages selected than `max_pages`, only the first `max_pages` are loaded
+    and the rest are returned as `remaining` page numbers for a follow-up call.
 
     `crop` = [x0, y0, x1, y1] as fractions (0-1) of the page, applied to every page.
     """
@@ -114,11 +129,9 @@ def load_pages(
     except Exception as e:  # pdfium / PIL decode errors
         raise DocumentError(f"cannot open {name or 'document'} as PDF or image: {e}") from e
     selected = parse_pages(pages, total)
+    remaining: list[int] = []
     if max_pages is not None and len(selected) > max_pages:
-        raise ValueError(
-            f"{len(selected)} pages selected; the limit per call is {max_pages}. "
-            "Pass a smaller page range (e.g. pages='1-10') and call again."
-        )
+        selected, remaining = selected[:max_pages], selected[max_pages:]
     out: list[Page] = []
     if _is_pdf(data, name):
         import pypdfium2 as pdfium
@@ -139,7 +152,7 @@ def load_pages(
         out = [Page(p, frames[p - 1]) for p in selected]
     if crop:
         out = [_crop_page(pg, crop) for pg in out]
-    return total, out
+    return total, out, remaining
 
 
 def _crop_page(pg: Page, box: list[float]) -> Page:

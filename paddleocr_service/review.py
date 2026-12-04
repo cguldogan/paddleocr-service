@@ -44,6 +44,9 @@ def _status(v: dict | None) -> tuple[str, str]:
         return "na", "no PDF text to compare: check visually"
     if v["status"] == "match":
         return "ok", f"matches PDF text ({v['words_total']} words, {v['numbers_total']} numbers)"
+    if v["status"] == "low_match":
+        return "bad", (f"only {v['words_matched']}/{v['words_total']} PDF words read · "
+                       "likely charts/figures or cut-off output: check visually")
     parts = []
     if v["missing"]:
         parts.append(f"{len(v['missing'])} PDF word{'s' if len(v['missing']) != 1 else ''} not found")

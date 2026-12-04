@@ -47,7 +47,7 @@ async def parse(
     if task not in PROMPTS:
         raise ValueError(f"unknown task {task!r}; expected one of {sorted(PROMPTS)}")
     t0 = time.time()
-    total, loaded = await asyncio.to_thread(
+    total, loaded, remaining = await asyncio.to_thread(
         documents.load_pages, data, name, pages, max_pages, crop
     )
     results, for_review = [], []
@@ -83,6 +83,9 @@ async def parse(
         "pages": results,
         "seconds": round(time.time() - t0, 2),
     }
+    if remaining:
+        result["remaining_pages"] = documents.format_pages(remaining)
+        result["next_pages"] = documents.format_pages(remaining[:len(loaded)])
     if review:
         html = review_page.build(name, task, for_review, result["seconds"])
         path = await asyncio.to_thread(review_page.save, name, html)
@@ -178,7 +181,8 @@ async def rest_parse(request: Request) -> JSONResponse:
             return JSONResponse({
                 "file": name, "markdown": tooltext.to_markdown(result),
                 "checks": tooltext.check_lines(result), "seconds": result["seconds"],
-                **{k: result[k] for k in ("review_url", "review_path") if k in result},
+                **{k: result[k] for k in ("review_url", "review_path", "remaining_pages",
+                                          "next_pages") if k in result},
             })
         return JSONResponse(result)
     except (ValueError, OSError) as e:  # includes JSONDecodeError, DocumentError

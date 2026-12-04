@@ -20,15 +20,16 @@ def test_parse_pages():
 
 def test_pdf_pages_and_crop():
     data = (FIX / "sample.pdf").read_bytes()
-    total, pages = documents.load_pages(data, "sample.pdf", "1,3")
+    total, pages, _ = documents.load_pages(data, "sample.pdf", "1,3")
     assert total == 3 and [p.number for p in pages] == [1, 3]
     assert pages[0].words is None  # image-only PDF: no text layer
-    _, [full] = documents.load_pages(data, "sample.pdf", "1")
-    _, [half] = documents.load_pages(data, "sample.pdf", "1", crop=[0, 0, 0.5, 1])
+    _, [full], _ = documents.load_pages(data, "sample.pdf", "1")
+    _, [half], _ = documents.load_pages(data, "sample.pdf", "1", crop=[0, 0, 0.5, 1])
     full, half = full.image, half.image
     assert abs(half.size[0] - full.size[0] / 2) <= 1 and half.size[1] == full.size[1]
-    with pytest.raises(ValueError):
-        documents.load_pages(data, "sample.pdf", None, max_pages=2)
+    _, first, rest = documents.load_pages(data, "sample.pdf", None, max_pages=2)
+    assert [p.number for p in first] == [1, 2] and rest == [3]
+    assert documents.format_pages([1, 2, 3, 5, 7, 8]) == "1-3,5,7-8"
 
 
 def test_read_path_rejects_relative_and_unknown(tmp_path):
@@ -95,10 +96,29 @@ def test_verify_bag_of_words_and_numbers():
 
 def test_digital_pdf_text_layer_words():
     data = (FIX / "digital_report.pdf").read_bytes()
-    _, [pg] = documents.load_pages(data, "digital_report.pdf", "1")
+    _, [pg], _ = documents.load_pages(data, "digital_report.pdf", "1")
     toks = [w for w, _ in pg.words]
     assert "NRF-HV-2026-114" in toks and "412" in toks
     w, h = pg.image.size
     assert all(0 <= b[0] < b[2] <= w and 0 <= b[1] < b[3] <= h for _, b in pg.words)
-    _, [top] = documents.load_pages(data, "digital_report.pdf", "1", crop=[0, 0, 1, 0.2])
+    _, [top], _ = documents.load_pages(data, "digital_report.pdf", "1", crop=[0, 0, 1, 0.2])
     assert top.words and len(top.words) < len(pg.words)
+
+
+def test_verify_ignores_split_differences_and_latex():
+    W = lambda *ws: [(w, [0, 0, 1, 1]) for w in ws]
+    # superscript affiliation, line-break hyphenation, compound, list, LaTeX delta
+    words = W("Zhou2,a", "ex-", "perimental", "large", "scale", "20,", "100", "∆", "gain", "8.4",
+              "xctrl", "1Google", "84")
+    v = verify.compare("Zhou 2,a experimental large-scale 20,100 $\\Delta$ gain 8.4 x_{\\mathrm{ctrl}} 1 Google 84", words)
+    assert v["status"] == "match", v
+    v = verify.compare("Zhou 2,a experimental large-scale 20,100 $\\Delta$ gain 8.1 x_{\\mathrm{ctrl}} 1 Google 8", words)
+    assert [m["text"] for m in v["missing"]] == ["8.4", "84"] and [x["text"] for x in v["extra"]] == ["8.1", "8"]
+    # most PDF words absent: a figure page, not a word list
+    v = verify.compare("Figure 3", W(*[f"label{i}" for i in range(40)], "Figure", "3"))
+    assert v["status"] == "low_match" and "LOW" in verify.summary_line(3, v)
+
+
+def test_verify_keeps_plain_underscores():
+    v = verify.compare("cell line CVCL_0399", [(w, [0, 0, 1, 1]) for w in ("cell", "line", "CVCL_0399")])
+    assert v["status"] == "match", v

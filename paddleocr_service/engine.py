@@ -159,6 +159,8 @@ class Engine:
         finally:
             ip.max_pixels = self._default_max_pixels
         gen = getattr(last, "generation_tokens", 0) or 0
+        log.info("%s %dx%d: %d tokens in %.1fs%s", task, *image.size, gen, time.time() - t,
+                 " (truncated)" if gen >= max_tokens else "")
         return Recognition(
             raw="".join(text).strip(),
             prompt_tokens=getattr(last, "prompt_tokens", 0) or 0,

@@ -28,8 +28,9 @@ TOOL_DOC = """Parse a PDF or image file with PaddleOCR-VL and return Markdown.
         task: ocr (page text, default) | table (Markdown table; crop to the table first
             for whole pages) | chart (chart to data table) | formula (LaTeX) |
             seal (stamp text) | spotting (each text line with its pixel box, JSON).
-        pages: 1-based page selection such as "1-3,7". Default: all pages
-            (at most 30 per call; split longer documents into ranges).
+        pages: 1-based page selection such as "1-3,7". Default: all pages. At most 30
+            pages are parsed per call; for longer selections the first 30 are parsed and
+            the result names the pages to request next.
         crop: Optional [x0, y0, x1, y1] as fractions of the page (0-1), applied to
             every selected page, e.g. [0, 0.3, 1, 0.6] for the middle band.
         output_path: Optional absolute .md/.json/.txt path to also write the result to.
@@ -65,7 +66,8 @@ def check_lines(result: dict) -> list[str]:
 
     if result["task"] == "spotting":
         return []
-    return [summary_line(p["page"], p.get("verification")) for p in result["pages"]]
+    return [summary_line(p["page"], p.get("verification"), p.get("truncated", False))
+            for p in result["pages"]]
 
 
 def format_tool_result(result: dict, output_path: str | None) -> str:
@@ -85,6 +87,14 @@ def format_tool_result(result: dict, output_path: str | None) -> str:
     )
     if any(p["truncated"] for p in result["pages"]):
         summary += " (some pages truncated; raise max_tokens)"
+    if result.get("remaining_pages"):
+        done = len(result["pages"])
+        summary += (
+            f"\nNOT FINISHED: only the first {done} selected pages were parsed (limit per call). "
+            f"Still to do: pages {result['remaining_pages']}. "
+            f"Call parse_document again with pages=\"{result['next_pages']}\" (same other "
+            "arguments) and repeat until nothing remains."
+        )
     checks = check_lines(result)
     if checks:
         summary += "\nCheck against the PDF's own text:\n" + "\n".join("- " + c for c in checks)
