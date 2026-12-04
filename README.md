@@ -25,6 +25,30 @@ The model loads on the first request (about 0.5 s warm, ~15 s cold) and is unloa
 `crop` is `[x0, y0, x1, y1]` as fractions of the page (0–1).
 Only `spotting` uses the larger pixel budget. Giving other tasks a larger budget made full-page OCR worse in testing.
 
+## Checking the OCR
+
+**Against the PDF's own text (automatic).** Many PDFs exported from software contain their text.
+Every such page is compared with the OCR output, ignoring word order, with numbers counted separately.
+Results appear in `verification` per page in JSON, `checks` in markdown format, and the first lines of the MCP result:
+
+```
+page 1: 139/141 words, 32/34 numbers match the PDF text — not in OCR: 8.4, 236; only in OCR: 8.1, 263
+```
+
+Scans and images have no such text; they say `no PDF text layer to check against (review visually)`.
+If the PDF's text was itself made by another OCR tool, a difference means one of the two is wrong.
+Lone letters are ignored, because separators like `|` are often read as `I`. Lone digits are not ignored.
+
+**Review page (`review=true`).** This builds a self-contained HTML page for each request and returns
+`review_url` (served at `/review/<file>`) and `review_path` (under `~/.local/share/paddleocr-service/results/reviews/`,
+kept 30 days). It adds a second model pass (`spotting`) per page to get line boxes.
+
+- The scan, with a box around every recognized line. Click a box to see what was read there.
+- **Text on page** (key `T`) draws the recognized text over the scan at the same place. Flip it on and off to spot misreads.
+- **Differences**: words in the PDF text that the OCR missed are red boxes on the scan, and OCR words not in the PDF are red in the text.
+
+`tests/fixtures/tampered_report.pdf` shows this. Its text layer says 8.4 and 236, but the page shows 8.1 and 263.
+
 ## REST
 
 ```sh
@@ -35,7 +59,7 @@ curl -s localhost:8090/v1/parse -H 'content-type: application/json' \
   -d '{"path":"/abs/report.pdf","pages":"1","task":"table","crop":[0.05,0.30,0.95,0.43]}'
 ```
 
-Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`).
+Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`), `review` (`true` for a review page).
 Unreadable or corrupt files return HTTP 400 with an `error` message.
 The JSON response has one entry per page with `markdown`, `raw`, token counts, `truncated` and `stray_loc_tokens`.
 Requests are processed one page at a time on a single MLX thread.
@@ -66,7 +90,7 @@ Oh My Pi uses the same proxy, configured in `~/.omp/agent/mcp.json`:
   "timeout": 900000}}}
 ```
 
-`parse_document(path, task="ocr", pages=None, crop=None, output_path=None, max_tokens=4096)`.
+`parse_document(path, task="ocr", pages=None, crop=None, output_path=None, max_tokens=4096, review=False)`.
 It handles at most 30 pages per call. Results longer than 30k characters are written to
 `~/.local/share/paddleocr-service/results/` and the tool returns the path plus a preview.
 `output_path` must be an absolute `.md`, `.json` or `.txt` path.

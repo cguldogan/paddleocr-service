@@ -11,6 +11,7 @@ the single launchd-managed service process.
 from __future__ import annotations
 
 import json
+import logging
 import os
 
 import httpx
@@ -33,6 +34,7 @@ async def parse_document(
     crop: list[float] | None = None,
     output_path: str | None = None,
     max_tokens: int = 4096,
+    review: bool = False,
 ) -> str:
     try:
         data, name = read_path(path)
@@ -41,6 +43,8 @@ async def parse_document(
     form = {"task": task, "max_tokens": str(max_tokens), "max_pages": str(tooltext.MCP_MAX_PAGES)}
     if pages:
         form["pages"] = pages
+    if review:
+        form["review"] = "true"
     if crop:
         form["crop"] = json.dumps(crop)
     try:
@@ -61,6 +65,7 @@ async def parse_document(
 
 
 def main():
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     mcp.run("stdio")
 
 

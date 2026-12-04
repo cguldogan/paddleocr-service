@@ -35,6 +35,11 @@ TOOL_DOC = """Parse a PDF or image file with PaddleOCR-VL and return Markdown.
         output_path: Optional absolute .md/.json/.txt path to also write the result to.
             Long results are always written to a file and summarised.
         max_tokens: Generation budget per page (default 4096).
+        review: Also build an HTML review page (scan with line boxes next to the text,
+            differences marked) and return its URL. Adds a second model pass per page.
+
+    PDFs that contain their own text are checked against it automatically; the
+    result starts with a per-page match summary. Report any differences to the user.
     """
 
 
@@ -55,6 +60,14 @@ def to_markdown(result: dict) -> str:
     return "\n\n".join(parts).strip() + "\n"
 
 
+def check_lines(result: dict) -> list[str]:
+    from .verify import summary_line
+
+    if result["task"] == "spotting":
+        return []
+    return [summary_line(p["page"], p.get("verification")) for p in result["pages"]]
+
+
 def format_tool_result(result: dict, output_path: str | None) -> str:
     """Tool text for a /v1/parse-shaped result. Raises ValueError for a bad output_path."""
     name, task = result["file"], result["task"]
@@ -72,6 +85,11 @@ def format_tool_result(result: dict, output_path: str | None) -> str:
     )
     if any(p["truncated"] for p in result["pages"]):
         summary += " (some pages truncated; raise max_tokens)"
+    checks = check_lines(result)
+    if checks:
+        summary += "\nCheck against the PDF's own text:\n" + "\n".join("- " + c for c in checks)
+    if result.get("review_url"):
+        summary += f"\nReview page: {result['review_url']} (file: {result['review_path']})"
     if output_path is None and len(body) > MCP_INLINE_CHARS:
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

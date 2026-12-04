@@ -13,15 +13,17 @@ import time
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 
-from . import documents, postprocess, tooltext
+from . import documents, postprocess, tooltext, verify
+from . import review as review_page
 from .engine import PROMPTS, Engine
 
 DEFAULT_MODEL = os.path.expanduser(
     "~/.local/share/paddleocr-service/models/PaddleOCR-VL-1.8-8bit"
 )
 REST_MAX_PAGES = 200
+SELF_URL = os.environ.get("PADDLEOCR_URL", "http://127.0.0.1:8090").rstrip("/")
 READ_TIMEOUT = 15  # s; a read blocked by macOS privacy protection never returns
 
 engine = Engine(
@@ -39,19 +41,22 @@ async def parse(
     crop: list[float] | None = None,
     max_tokens: int = 4096,
     max_pages: int | None = REST_MAX_PAGES,
+    review: bool = False,
+    base_url: str = "",
 ) -> dict:
     if task not in PROMPTS:
         raise ValueError(f"unknown task {task!r}; expected one of {sorted(PROMPTS)}")
     t0 = time.time()
-    total, images = await asyncio.to_thread(
+    total, loaded = await asyncio.to_thread(
         documents.load_pages, data, name, pages, max_pages, crop
     )
-    results = []
-    for page_no, img in images:
+    results, for_review = [], []
+    for pg in loaded:
+        img = pg.image
         rec = await asyncio.wrap_future(engine.submit(img, task, max_tokens))
         out = postprocess.render(task, rec.raw, *img.size)
-        results.append({
-            "page": page_no,
+        entry = {
+            "page": pg.number,
             "width": img.size[0],
             "height": img.size[1],
             **out,
@@ -60,14 +65,30 @@ async def parse(
             "generated_tokens": rec.generated_tokens,
             "truncated": rec.truncated,
             "seconds": rec.seconds,
-        })
-    return {
+            "verification": verify.compare(out["markdown"], pg.words)
+            if pg.words is not None and task != "spotting" else None,
+        }
+        results.append(entry)
+        if review:
+            if task == "spotting":
+                lines = out["items"]
+            else:
+                spot = await asyncio.wrap_future(engine.submit(img, "spotting", max(max_tokens, 4096)))
+                lines = postprocess.spotting_items(spot.raw, *img.size)
+            for_review.append({**entry, "image": img, "lines": lines})
+    result = {
         "file": name,
         "task": task,
         "total_pages": total,
         "pages": results,
         "seconds": round(time.time() - t0, 2),
     }
+    if review:
+        html = review_page.build(name, task, for_review, result["seconds"])
+        path = await asyncio.to_thread(review_page.save, name, html)
+        result["review_path"] = str(path)
+        result["review_url"] = f"{base_url}/review/{path.name}"
+    return result
 
 
 async def read_path(path: str) -> tuple[bytes, str]:
@@ -94,10 +115,12 @@ async def parse_document(
     crop: list[float] | None = None,
     output_path: str | None = None,
     max_tokens: int = 4096,
+    review: bool = False,
 ) -> str:
     try:
         data, name = await read_path(path)
-        result = await parse(data, name, task, pages, crop, max_tokens, tooltext.MCP_MAX_PAGES)
+        result = await parse(data, name, task, pages, crop, max_tokens, tooltext.MCP_MAX_PAGES,
+                             review=review, base_url=SELF_URL)
         return tooltext.format_tool_result(result, output_path)
     except (ValueError, OSError) as e:
         raise ToolError(str(e)) from e
@@ -132,7 +155,7 @@ async def rest_parse(request: Request) -> JSONResponse:
                 return JSONResponse({"error": "missing 'file' upload"}, status_code=400)
             data, name = await upload.read(), upload.filename or "upload"
             args = {k: form.get(k) for k in
-                    ("task", "pages", "crop", "max_tokens", "max_pages", "format")}
+                    ("task", "pages", "crop", "max_tokens", "max_pages", "format", "review")}
         else:
             args = await request.json()
             if "path" not in args:
@@ -148,13 +171,27 @@ async def rest_parse(request: Request) -> JSONResponse:
             crop=crop or None,
             max_tokens=int(args.get("max_tokens") or 4096),
             max_pages=min(int(args.get("max_pages") or REST_MAX_PAGES), REST_MAX_PAGES),
+            review=str(args.get("review") or "").lower() in ("1", "true", "yes", "on"),
+            base_url=str(request.base_url).rstrip("/"),
         )
         if (args.get("format") or "json") == "markdown":
-            return JSONResponse({"file": name, "markdown": tooltext.to_markdown(result),
-                                 "seconds": result["seconds"]})
+            return JSONResponse({
+                "file": name, "markdown": tooltext.to_markdown(result),
+                "checks": tooltext.check_lines(result), "seconds": result["seconds"],
+                **{k: result[k] for k in ("review_url", "review_path") if k in result},
+            })
         return JSONResponse(result)
     except (ValueError, OSError) as e:  # includes JSONDecodeError, DocumentError
         return JSONResponse({"error": str(e)}, status_code=400)
+
+
+@mcp.custom_route("/review/{name}", methods=["GET"])
+async def review_file(request: Request):
+    name = request.path_params["name"]
+    path = review_page.REVIEW_DIR / name
+    if "/" in name or not name.endswith(".html") or not path.is_file():
+        return PlainTextResponse("not found", status_code=404)
+    return FileResponse(path, media_type="text/html")
 
 
 app = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=True)

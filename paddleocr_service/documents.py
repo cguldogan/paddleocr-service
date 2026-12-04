@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image, ImageSequence
@@ -55,14 +56,56 @@ def page_count(data: bytes, name: str = "") -> int:
         return getattr(im, "n_frames", 1)
 
 
+@dataclass
+class Page:
+    number: int
+    image: Image.Image
+    # Words from the PDF's own text layer as (text, [x0, y0, x1, y1]) in image
+    # pixels, or None when there is no text layer (scans, images).
+    words: list[tuple[str, list[float]]] | None = None
+
+
+MIN_TEXT_LAYER_CHARS = 20
+
+
+def _text_layer_words(page, scale: float) -> list[tuple[str, list[float]]] | None:
+    tp = page.get_textpage()
+    try:
+        n = tp.count_chars()
+        height = page.get_height()
+        words: list[tuple[str, list[float]]] = []
+        cur, box = [], None
+        def flush():
+            nonlocal cur, box
+            if cur:
+                words.append(("".join(cur), [round(v, 1) for v in box]))
+            cur, box = [], None
+        for i in range(n):
+            ch = tp.get_text_range(i, 1)
+            if not ch or ch.isspace():
+                flush()
+                continue
+            l, b, r, t = tp.get_charbox(i)
+            px = [l * scale, (height - t) * scale, r * scale, (height - b) * scale]
+            box = px if box is None else [min(box[0], px[0]), min(box[1], px[1]),
+                                          max(box[2], px[2]), max(box[3], px[3])]
+            cur.append(ch)
+        flush()
+    finally:
+        tp.close()
+    if sum(len(w) for w, _ in words) < MIN_TEXT_LAYER_CHARS:
+        return None
+    return words
+
+
 def load_pages(
     data: bytes,
     name: str = "",
     pages: str | None = None,
     max_pages: int | None = None,
     crop: list[float] | None = None,
-) -> tuple[int, list[tuple[int, Image.Image]]]:
-    """Return (total_pages, [(page_number, RGB image), ...]) for the selected pages.
+) -> tuple[int, list[Page]]:
+    """Return (total_pages, [Page, ...]) for the selected pages.
 
     `crop` = [x0, y0, x1, y1] as fractions (0-1) of the page, applied to every page.
     """
@@ -76,25 +119,41 @@ def load_pages(
             f"{len(selected)} pages selected; the limit per call is {max_pages}. "
             "Pass a smaller page range (e.g. pages='1-10') and call again."
         )
-    images: list[tuple[int, Image.Image]] = []
+    out: list[Page] = []
     if _is_pdf(data, name):
         import pypdfium2 as pdfium
 
+        scale = PDF_DPI / 72
         with _pdfium_lock:
             doc = pdfium.PdfDocument(data)
             try:
                 for p in selected:
-                    bitmap = doc[p - 1].render(scale=PDF_DPI / 72)
-                    images.append((p, bitmap.to_pil().convert("RGB")))
+                    page = doc[p - 1]
+                    img = page.render(scale=scale).to_pil().convert("RGB")
+                    out.append(Page(p, img, _text_layer_words(page, scale)))
             finally:
                 doc.close()
     else:
         with Image.open(io.BytesIO(data)) as im:
             frames = [f.convert("RGB") for f in ImageSequence.Iterator(im)]
-        images = [(p, frames[p - 1]) for p in selected]
+        out = [Page(p, frames[p - 1]) for p in selected]
     if crop:
-        images = [(p, _crop(img, crop)) for p, img in images]
-    return total, images
+        out = [_crop_page(pg, crop) for pg in out]
+    return total, out
+
+
+def _crop_page(pg: Page, box: list[float]) -> Page:
+    img = _crop(pg.image, box)
+    words = None
+    if pg.words is not None:
+        w, h = pg.image.size
+        ox, oy = round(float(box[0]) * w), round(float(box[1]) * h)
+        words = []
+        for text, (x0, y0, x1, y1) in pg.words:
+            cx, cy = (x0 + x1) / 2 - ox, (y0 + y1) / 2 - oy
+            if 0 <= cx < img.size[0] and 0 <= cy < img.size[1]:
+                words.append((text, [x0 - ox, y0 - oy, x1 - ox, y1 - oy]))
+    return Page(pg.number, img, words)
 
 
 def _crop(img: Image.Image, box: list[float]) -> Image.Image:

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from paddleocr_service import documents, postprocess
+from paddleocr_service import documents, postprocess, verify
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -21,9 +21,11 @@ def test_parse_pages():
 def test_pdf_pages_and_crop():
     data = (FIX / "sample.pdf").read_bytes()
     total, pages = documents.load_pages(data, "sample.pdf", "1,3")
-    assert total == 3 and [p for p, _ in pages] == [1, 3]
-    _, [(_, full)] = documents.load_pages(data, "sample.pdf", "1")
-    _, [(_, half)] = documents.load_pages(data, "sample.pdf", "1", crop=[0, 0, 0.5, 1])
+    assert total == 3 and [p.number for p in pages] == [1, 3]
+    assert pages[0].words is None  # image-only PDF: no text layer
+    _, [full] = documents.load_pages(data, "sample.pdf", "1")
+    _, [half] = documents.load_pages(data, "sample.pdf", "1", crop=[0, 0, 0.5, 1])
+    full, half = full.image, half.image
     assert abs(half.size[0] - full.size[0] / 2) <= 1 and half.size[1] == full.size[1]
     with pytest.raises(ValueError):
         documents.load_pages(data, "sample.pdf", None, max_pages=2)
@@ -70,3 +72,33 @@ def test_corrupt_files_raise_document_error():
         documents.load_pages(b"%PDF-1.7 garbage", "bad.pdf")
     with pytest.raises(documents.DocumentError):
         documents.load_pages(b"not an image", "bad.png")
+
+
+def test_verify_bag_of_words_and_numbers():
+    words = [("Winter", [0, 0, 1, 1]), ("wheat", [1, 0, 2, 1]), ("412", [2, 0, 3, 1]),
+             ("8.4", [3, 0, 4, 1]), ("(EUR/t)", [4, 0, 5, 1])]
+    # order differs, punctuation differs: still a match
+    v = verify.compare("EUR/t: wheat WINTER 412 8.4", words)
+    assert v["status"] == "match" and v["numbers_matched"] == v["numbers_total"] == 2
+    v = verify.compare("Winter wheat 412 8.1 EUR/t", words)
+    assert v["status"] == "differences"
+    assert [m["text"] for m in v["missing"]] == ["8.4"] and v["missing"][0]["box"] == [3, 0, 4, 1]
+    text = "Winter wheat 412 8.1 EUR/t"
+    [x] = v["extra"]
+    assert text[x["span"][0]:x["span"][1]] == "8.1"
+    assert v["numbers_matched"] == 1 and v["numbers_total"] == 2
+    assert "not in OCR: 8.4" in verify.summary_line(1, v)
+    # a separator read as "I" is ignored, a lone digit is not
+    assert verify.compare("Winter wheat I 412 8.4 EUR/t", words)["status"] == "match"
+    assert verify.compare("Winter wheat 7 412 8.4 EUR/t", words)["status"] == "differences"
+
+
+def test_digital_pdf_text_layer_words():
+    data = (FIX / "digital_report.pdf").read_bytes()
+    _, [pg] = documents.load_pages(data, "digital_report.pdf", "1")
+    toks = [w for w, _ in pg.words]
+    assert "NRF-HV-2026-114" in toks and "412" in toks
+    w, h = pg.image.size
+    assert all(0 <= b[0] < b[2] <= w and 0 <= b[1] < b[3] <= h for _, b in pg.words)
+    _, [top] = documents.load_pages(data, "digital_report.pdf", "1", crop=[0, 0, 1, 0.2])
+    assert top.words and len(top.words) < len(pg.words)
