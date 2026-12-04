@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.cguldogan.paddleocr-service</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/arch</string><string>-arm64</string>
+    <string>__PROJECT__/.venv/bin/python</string>
+    <string>-m</string><string>paddleocr_service</string>
+    <string>--host</string><string>127.0.0.1</string>
+    <string>--port</string><string>8090</string>
+  </array>
+  <key>WorkingDirectory</key><string>__PROJECT__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HF_HUB_OFFLINE</key><string>1</string>
+    <key>PADDLEOCR_MODEL</key><string>__HOME__/.local/share/paddleocr-service/models/PaddleOCR-VL-1.8-8bit</string>
+    <key>PADDLEOCR_IDLE_UNLOAD</key><string>900</string>
+    <key>PADDLEOCR_JOB_TIMEOUT</key><string>300</string>
+    <key>PYTHONUNBUFFERED</key><string>1</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/paddleocr-service/service.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/paddleocr-service/service.log</string>
+</dict>
+</plist>
