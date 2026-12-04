@@ -3,6 +3,7 @@ name = "paddleocr-service"
 version = "0.1.0"
 description = "Local PaddleOCR-VL-1.8 (MLX) document parsing service: REST API + MCP server"
 requires-python = ">=3.11"
+license = "Apache-2.0"
 dependencies = [
     "mlx-vlm==0.8.2",
     "fastapi>=0.115",

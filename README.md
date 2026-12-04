@@ -135,3 +135,7 @@ The venv is arm64 (`arch -arm64`); the login shell runs under Rosetta.
 - `a4_report.png`, `digital_report.pdf`, `tampered_report.pdf` and the report pages in `sample.pdf` were generated for this project (fictional farm and company data).
 - `paddle_general_ocr_001.png` and `paddle_table_recognition.jpg` (also page 3 of `sample.pdf`) come from Hugging Face's
   [`hf-internal-testing/transformers-synthetic-assets`](https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets) (CC0-1.0).
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). The PaddleOCR-VL-1.8 model weights are not part of this repository; they have their own license (Apache-2.0, from PaddlePaddle).
