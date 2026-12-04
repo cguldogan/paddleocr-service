@@ -124,6 +124,28 @@ def test_verify_keeps_plain_underscores():
     assert v["status"] == "match", v
 
 
+
+def test_verify_math_and_number_normalization():
+    W = lambda *ws: [(w, [0, 0, 1, 1]) for w in ws]
+    # \( \) math, \log, Greek, powers of ten, percent, leading zero, colon, apostrophes
+    words = W("We", "set", "sm", "=", "log10", "δx", "106", "cells", "at", "5%", "p", "<", ".001",
+              "doi:10.1016/j.cell", "Cameron1", "cell’s")
+    text = ("We set \\(s_{m}\\) = \\log_{10} \\(\\delta x\\) \\(10^{6}\\) cells at \\(5\\%\\) "
+            "p < 0.001 doi:10.1016/j.cell Cameron\\(^{1}\\) cell's")
+    v = verify.compare(text, words)
+    assert v["status"] == "match", v
+    # a wrong digit anywhere still counts: exponent, superscript, leading-zero number, percent
+    for bad, want in (("10^{7}", "106"), ("Cameron\\(^{4}\\)", "cameron1"),
+                      ("0.002", ".001"), ("\\(6\\%\\)", "5%")):
+        good = {"106": "10^{6}", "cameron1": "Cameron\\(^{1}\\)", ".001": "0.001", "5%": "\\(5\\%\\)"}[want]
+        v = verify.compare(text.replace(good, bad), words)
+        assert v["status"] != "match", (bad, v)
+        assert v["numbers_matched"] < v["numbers_total"], (bad, v)
+    # spans of extra tokens point into the original text, also inside math
+    t2 = text.replace("10^{6}", "10^{7}")
+    assert {t2[x["span"][0]:x["span"][1]] for x in verify.compare(t2, words)["extra"]} >= {"7"}
+
+
 def test_find_loop():
     from paddleocr_service.engine import find_loop
     ok = "Normal text. " * 3 + "| a | b |\n|---|---|\n| 1 | 2 |\n"

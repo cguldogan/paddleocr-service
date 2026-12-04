@@ -44,27 +44,77 @@ SEP = re.compile(r"[-,'’/]")
 LOW_MATCH = 0.75     # below this share of PDF words found, the page needs a visual check
 SKIPPED_BLOCK = 20   # this many unread words with few misreads = a skipped chart/figure
 
+# Applied to both sides, length-preserving so OCR offsets stay valid.
+APOS = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "′": "'"})
+# doi:10.1016 / Figure:3 split at the colon; 10:30 stays whole.
+COLON = re.compile(r"(?<=[^\W\d]):(?=\w)|(?<=\w):(?=[^\W\d])")
+LEAD_ZERO = re.compile(r"^0\.(?=\d)")   # 0.001 == .001 (the PDF often omits the zero)
 
-def _clean_ocr(text: str) -> tuple[str, list[int]]:
-    """Drop LaTeX markup (x_{\\mathrm{ctrl}} -> xctrl) and map each kept char to its offset.
+# Math spans. The model writes inline math as \( \) and display math as \[ \]; $ also occurs.
+MATH = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]|\$\$(.*?)\$\$|\$(.*?)\$", re.S)
+MATH_ATOM = re.compile(r"[^\W\d_]+|\d+(?:[.,]\d+)*(?:\\?%)?")
+# Commands that print as a word (\log, \max) or as a Greek letter (\delta -> δ).
+MATH_WORD_OP = re.compile(r"\\(max|min|log|ln|exp|sum|prod|arg|sin|cos|tan|lim|det)(?![A-Za-z])")
+GREEK = re.compile(r"\\(alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu|nu|xi|"
+                   r"pi|rho|sigma|tau|upsilon|phi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|"
+                   r"Sigma|Upsilon|Phi|Psi|Omega)(?![A-Za-z])")
+# 10^{6}: the PDF prints the exponent glued on (106).
+POWER = re.compile(r"(\d+)\s*\^\s*\{?\s*(\d+)\s*\}?")
+STRIP = re.compile(r"[\W_]")
 
-    _ ^ { } are removed only inside $...$ or right before a brace, so plain text such as
-    CVCL_0399 keeps its underscore.
+
+def _pre(text: str) -> str:
+    return COLON.sub(" ", text.translate(APOS))
+
+
+def _canon(tok: str) -> str:
+    return LEAD_ZERO.sub("", tok)
+
+
+def _blank(m: re.Match) -> str:
+    return " " * len(m.group())
+
+
+def _word_cmd(m: re.Match) -> str:
+    """\\log -> ' log', \\delta -> 'δ     ' (same length, so offsets hold)."""
+    name = m.group(1)
+    if m.re is GREEK:
+        case = "CAPITAL" if name[0].isupper() else "SMALL"
+        ch = unicodedata.lookup(f"GREEK {case} LETTER {name.upper().replace('LAMBDA', 'LAMDA')}")
+        return ch + " " * (len(m.group()) - 1)
+    return " " + name
+
+
+def _clean_ocr(text: str) -> tuple[str, list[int], list[tuple[str, int, int]], list[tuple[str, str]]]:
+    """Split OCR text into plain text (with an offset map) and math atoms.
+
+    Plain text: LaTeX markup outside math is dropped (x_{\\mathrm{ctrl}} -> x ctrl); _ ^ { }
+    are removed only right before a brace, so CVCL_0399 keeps its underscore.
+    Math spans: each letter run or number inside becomes an atom (token, start, end), and
+    each power such as 10^{6} is listed as (base, exponent).
     """
-    out, idx, i, math = [], [], 0, False
+    text = GREEK.sub(_word_cmd, MATH_WORD_OP.sub(_word_cmd, _pre(text)))
+    out, idx, atoms, powers = [], [], [], []
+    spans = [(m.start(), m.end()) for m in MATH.finditer(text)]
+    si, i = 0, 0
     while i < len(text):
+        if si < len(spans) and i == spans[si][0]:
+            a, b = spans[si]
+            body = LATEX_CMD.sub(_blank, text[a:b])
+            atoms += [(m.group().replace("\\", "").casefold(), a + m.start(), a + m.end())
+                      for m in MATH_ATOM.finditer(body)]
+            powers += POWER.findall(body)
+            out.append(" "); idx.append(a); i = b; si += 1
+            continue
         m = LATEX_CMD.match(text, i)
         if m:
             out.append(" "); idx.append(i); i = m.end(); continue
         c = text[i]
-        if c == "$":
-            math = not math
-            out.append(" "); idx.append(i); i += 1; continue
-        if c in "{}" or (c in "_^" and (math or text[i + 1:i + 2] == "{")):
+        if c in "{}" or (c in "_^" and text[i + 1:i + 2] == "{"):
             i += 1; continue
         out.append(c); idx.append(i); i += 1
     idx.append(len(text))
-    return "".join(out), idx
+    return "".join(out), idx, atoms, powers
 
 
 def _key(tok: str) -> str:
@@ -77,19 +127,13 @@ def _take(c: Counter, tok: str, n: int = 1) -> None:
         del c[tok]
 
 
-def _reconcile(missing: Counter, extra: Counter) -> None:
-    """Cancel leftovers that differ only in how words were split (in place).
-
-    - a token with separators equals its parts on the other side
-      (large-scale / large scale, 20,100 / 20 100, 6b-d / 6b d)
-    - a token equals two tokens on the other side glued together, ignoring separators
-      (experimental / ex perimental, zhou2,a / zhou 2,a, xctrl / x ctrl)
-    - a superscript marker glued to a word (1google, acardiovascular, george4)
-    Numbers are never glued to numbers, so 84 vs 8 still counts as an error.
-    """
+def _split_cancel(missing: Counter, extra: Counter, sep: re.Pattern | str) -> None:
+    """A token with separators equals its parts on the other side
+    (large-scale / large scale, 20,100 / 20 100, 6b-d / 6b d)."""
+    split = sep.split if isinstance(sep, re.Pattern) else (lambda t: t.split(sep))
     for src, dst in ((extra, missing), (missing, extra)):
         for tok in list(src):
-            parts = [p for p in SEP.split(tok) if p]
+            parts = [p for p in split(tok) if p]
             if len(parts) < 2:
                 continue
             need = Counter(parts)
@@ -98,14 +142,26 @@ def _reconcile(missing: Counter, extra: Counter) -> None:
                 for p, n in need.items():
                     _take(dst, p, n)
 
+
+def _reconcile(missing: Counter, extra: Counter) -> None:
+    """Cancel leftovers that differ only in how words were split (in place).
+
+    - a token with separators equals its parts on the other side
+    - a token equals two tokens on the other side glued together, ignoring separators
+      (experimental / ex perimental, zhou2,a / zhou 2,a, xctrl / x ctrl)
+    - a superscript marker glued to a word (1google, acardiovascular, george4): only a
+      letter marker, or a digit marker that the other side also has on its own
+    Numbers are never glued to numbers, so 84 vs 8 still counts as an error.
+    """
+    for sep in ("-", "/"):  # one separator class at a time: 2,560-dimensional
+        _split_cancel(missing, extra, sep)
+    _split_cancel(missing, extra, SEP)
+
     def by_key(c: Counter) -> dict:
         d: dict = {}
         for t in c:
             d.setdefault(_key(t), []).append(t)
         return d
-
-    def marker_ok(lone: str, other: str) -> bool:
-        return len(lone) == 1 and (lone.isalpha() or not any(ch.isdigit() for ch in other))
 
     for src, dst in ((missing, extra), (extra, missing)):
         for tok in list(src):
@@ -120,9 +176,9 @@ def _reconcile(missing: Counter, extra: Counter) -> None:
                     ta, tb = idx.get(a, [None])[0], idx.get(b, [None])[0]
                     if ta and tb and (ta != tb or dst[ta] >= 2):
                         hit = [ta, tb]
-                    elif ta and marker_ok(b, a):
+                    elif ta and len(b) == 1 and b.isalpha():
                         hit = [ta]
-                    elif tb and marker_ok(a, b):
+                    elif tb and len(a) == 1 and a.isalpha():
                         hit = [tb]
                     if hit:
                         break
@@ -133,14 +189,85 @@ def _reconcile(missing: Counter, extra: Counter) -> None:
                     _take(dst, t)
 
 
+def _cover(k: str, pool: Counter, depth: int = 6) -> list[str] | None:
+    """Tokens from `pool` whose concatenation (ignoring punctuation) is exactly `k`."""
+    if not k:
+        return []
+    if depth == 0:
+        return None
+    for t in [t for t in pool if pool[t] > 0]:
+        tk = STRIP.sub("", t)
+        if not tk or not k.startswith(tk):
+            continue
+        pool[t] -= 1
+        rest = _cover(k[len(tk):], pool, depth - 1)
+        pool[t] += 1
+        if rest is not None:
+            return [t] + rest
+    return None
+
+
+def _cover_math(missing: Counter, extra: Counter, letters: Counter) -> None:
+    """A PDF word printed from math (xpseudo,m / ypert / s_m) is rebuilt from the math
+    letter atoms, plus leftover OCR tokens. It must use at least one math letter, and
+    pure numbers are never rebuilt from pieces."""
+    for tok in sorted(missing, key=len, reverse=True):
+        if not any(c.isalpha() for c in tok):
+            continue
+        while missing.get(tok, 0) > 0 and letters:
+            hit = _cover(STRIP.sub("", tok), letters + extra)
+            if not hit or not any(letters.get(t, 0) > 0 for t in hit):
+                break
+            _take(missing, tok)
+            for t in hit:
+                _take(letters if letters.get(t, 0) > 0 else extra, t)
+
+
+def _join_powers(missing: Counter, extra: Counter, powers: list[tuple[str, str]]) -> None:
+    """PDF 106 == OCR 10^{6}: digits compared exactly, base and exponent both leftover."""
+    for base, exp in powers:
+        tok = base + exp
+        if missing.get(tok, 0) > 0 and extra.get(base, 0) > 0 and extra.get(exp, 0) > (base == exp):
+            _take(missing, tok)
+            _take(extra, base)
+            _take(extra, exp)
+
+
+def _explode(missing: Counter, extra: Counter) -> None:
+    """Cancel leftovers part by part across separators ({2, 560-dimensional} vs
+    {2,560, dimensional}); a token clears only if all its parts cancel."""
+    def parts(c: Counter) -> Counter:
+        return Counter(p for t, n in c.items() for p in SEP.split(t) if p for _ in range(n))
+
+    common = parts(missing) & parts(extra)
+    if not common:
+        return
+    for src in (missing, extra):
+        avail = Counter(common)
+        for tok in sorted(src, key=len, reverse=True):
+            ps = Counter(p for p in SEP.split(tok) if p)
+            while ps and src.get(tok, 0) > 0 and all(avail.get(p, 0) >= n for p, n in ps.items()):
+                _take(src, tok)
+                avail -= ps
+
+
 def compare(ocr_text: str, words: list[tuple[str, list[float]]]) -> dict:
-    clean, idx = _clean_ocr(ocr_text)
-    layer = [(t, box) for w, box in words for t in TOKEN.findall(_norm(w)) if _counts(t)]
-    ocr = [(t, idx[s], idx[e - 1] + 1) for t, s, e in tokens(clean) if _counts(t)]
+    clean, idx, atoms, powers = _clean_ocr(ocr_text)
+    layer = [(_canon(t), box) for w, box in words
+             for t in TOKEN.findall(_norm(_pre(w))) if _counts(t)]
+    ocr = [(_canon(t), idx[s], idx[e - 1] + 1) for t, s, e in tokens(clean) if _counts(t)]
+    # Numbers inside math are ordinary tokens (they always count); letters go to a pool that
+    # may rebuild a PDF word, and unused ones are not reported (math has no reliable PDF text).
+    ocr += [(_canon(t), s, e) for t, s, e in atoms if t[0].isdigit()]
+    ocr.sort(key=lambda x: x[1])
+    letters = Counter(t for t, _, _ in atoms if not t[0].isdigit())
     want = Counter(t for t, _ in layer)
     got = Counter(t for t, _, _ in ocr)
     missing_c, extra_c = want - got, got - want
+    _join_powers(missing_c, extra_c, powers)
     _reconcile(missing_c, extra_c)
+    _cover_math(missing_c, extra_c, letters)
+    _explode(missing_c, extra_c)
 
     missing, left = [], Counter(missing_c)
     for t, box in layer:
