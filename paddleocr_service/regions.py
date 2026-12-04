@@ -4,30 +4,32 @@ Whole-page OCR on a page with a large table or chart often gets stuck repeating
 itself or skips the figure text. Here a layout model (PP-DocLayoutV3) finds the
 blocks; tables are read with the table prompt, figures and text with the OCR
 prompt, each in horizontal bands small enough for the model, cut at blank rows.
+All bands on a page are submitted concurrently so `Engine` batches them together.
 A band that still loops is split in half once.
-
-Measured on a 92-page report: five dense pages went from 1,395 to 3,480 of 3,537
-PDF words found. Text-only pages stay on the single whole-page call (same result,
-faster).
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
 from PIL import Image
 
-from . import postprocess
+from . import documents, postprocess
 
-MAX_PIXELS = 1003520            # the model's default pixel budget
+MAX_PIXELS = 1003520            # the model's default pixel budget (~102 DPI on full A4)
+MIN_PIXELS = 112896             # the model's minimum pixel budget
 FIGURE_MAX_PIXELS = MAX_PIXELS // 2
+TEXT_PIXEL_RATIO = 0.45         # ~134 DPI on 200-DPI text crops (avoids 200-DPI over-budgeting)
 PAD = 10                        # px around each block
+PAGE_CROP_PAD = 24              # px around full-page content union
 MIN_HALVE_HEIGHT = 120          # do not split bands thinner than this
 MIN_BAND = 80                   # a thinner last band is joined to the one above (slivers loop)
 TABLE_LABELS = {"table"}
 FIGURE_LABELS = {"chart", "image"}
+NON_PLAIN_LABELS = TABLE_LABELS | FIGURE_LABELS | {"formula", "seal"}
 FIGURE_NOTE = "<!-- text read from a figure; may be incomplete -->"
 
 
@@ -42,6 +44,17 @@ def needs_routing(blocks: list[dict]) -> bool:
     return any(b["label"] in TABLE_LABELS | FIGURE_LABELS for b in blocks)
 
 
+def is_plain_text_blocks(blocks: list[dict]) -> bool:
+    """True when layout found blocks and none require VLM structure/math/image reading."""
+    return bool(blocks) and not any(b["label"] in NON_PLAIN_LABELS for b in blocks)
+
+
+def text_pixel_budget(crop_size: tuple[int, int]) -> int:
+    """Proportional vision pixel budget for a 200-DPI text crop (~134 DPI target)."""
+    w, h = crop_size
+    return max(MIN_PIXELS, min(MAX_PIXELS, int(w * h * TEXT_PIXEL_RATIO)))
+
+
 def _area(b) -> int:
     return max(0, b[2] - b[0]) * max(0, b[3] - b[1])
 
@@ -52,6 +65,31 @@ def _inter(a, b) -> int:
 
 def _union(a, b) -> list[int]:
     return [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+
+
+def content_box(
+    blocks: list[dict],
+    page_size: tuple[int, int],
+    words: list[tuple[str, list[float]]] | None = None,
+    pad: int = PAGE_CROP_PAD,
+) -> list[int] | None:
+    """Bounding box covering all detected blocks (and PDF words, if any), or None if ~full page."""
+    if not blocks:
+        return None
+    w, h = page_size
+    x0 = min(b["box"][0] for b in blocks)
+    y0 = min(b["box"][1] for b in blocks)
+    x1 = max(b["box"][2] for b in blocks)
+    y1 = max(b["box"][3] for b in blocks)
+    if words:
+        x0 = min(x0, int(min(wb[0] for _, wb in words)))
+        y0 = min(y0, int(min(wb[1] for _, wb in words)))
+        x1 = max(x1, int(max(wb[2] for _, wb in words)) + 1)
+        y1 = max(y1, int(max(wb[3] for _, wb in words)) + 1)
+    box = [max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)]
+    if box[2] <= box[0] or box[3] <= box[1] or _area(box) >= int(0.85 * w * h):
+        return None
+    return box
 
 
 def plan(blocks: list[dict]) -> list[Region]:
@@ -82,27 +120,37 @@ def plan(blocks: list[dict]) -> list[Region]:
     return regions
 
 
-def _row_gaps(img: Image.Image, thr: int = 200, min_gap: int = 6) -> list[tuple[int, int]]:
-    """Runs of blank pixel rows (y0, y1)."""
-    ink = (np.asarray(img.convert("L")) < thr).any(axis=1)
+def _ink_rows(img: Image.Image, thr: int = 200) -> np.ndarray:
+    gray = img if img.mode == "L" else img.convert("L")
+    return (np.asarray(gray) < thr).any(axis=1)
+
+
+def _gaps_from_ink(ink: np.ndarray, min_gap: int = 6) -> list[tuple[int, int]]:
     gaps, start = [], None
     for y, v in enumerate(ink):
         if not v and start is None:
             start = y
-        if v and start is not None:
+        elif v and start is not None:
             if y - start >= min_gap:
                 gaps.append((start, y))
             start = None
     return gaps
 
 
-def bands(img: Image.Image, max_pixels: int) -> list[tuple[int, int]]:
-    """Split into horizontal bands of at most max_pixels, cut in blank rows where possible."""
-    w, h = img.size
+def _row_gaps(img: Image.Image, thr: int = 200, min_gap: int = 6) -> list[tuple[int, int]]:
+    """Runs of blank pixel rows (y0, y1)."""
+    return _gaps_from_ink(_ink_rows(img, thr), min_gap)
+
+
+def _bands_with_ink(
+    w: int, h: int, max_pixels: int, ink: np.ndarray | None, img: Image.Image | None = None
+) -> list[tuple[int, int]]:
     max_h = max(60, int(max_pixels / max(1, w)))
     if h <= max_h:
         return [(0, h)]
-    cuts = [(a + b) // 2 for a, b in _row_gaps(img)]
+    if ink is None:
+        ink = _ink_rows(img)
+    cuts = [(a + b) // 2 for a, b in _gaps_from_ink(ink)]
     out, y = [], 0
     while h - y > max_h:
         cand = [c for c in cuts if y + 40 < c <= y + max_h]
@@ -116,8 +164,17 @@ def bands(img: Image.Image, max_pixels: int) -> list[tuple[int, int]]:
     return out
 
 
-def _has_ink(img: Image.Image, thr: int = 200) -> bool:
-    return bool((np.asarray(img.convert("L")) < thr).any())
+def bands(img: Image.Image, max_pixels: int) -> list[tuple[int, int]]:
+    """Split into horizontal bands of at most max_pixels, cut in blank rows where possible."""
+    return _bands_with_ink(*img.size, max_pixels, None, img)
+
+
+def has_ink(img: Image.Image, thr: int = 200) -> bool:
+    gray = img if img.mode == "L" else img.convert("L")
+    return bool((np.asarray(gray) < thr).any())
+
+
+_has_ink = has_ink
 
 
 @dataclass
@@ -128,24 +185,56 @@ class Piece:
     halved: bool = False
 
 
-async def _read(engine, crop: Image.Image, task: str, max_pixels: int, max_tokens: int,
-                depth: int = 1) -> tuple[list[Piece], float]:
-    pieces, wasted = [], 0.0
-    for a, b in bands(crop, max_pixels):
-        sub = crop.crop((0, a, crop.width, b))
-        if not _has_ink(sub):
-            continue
-        rec = await asyncio.wrap_future(engine.submit(sub, task, max_tokens, retry=False))
+async def _read(
+    engine,
+    crop: Image.Image,
+    task: str,
+    band_budget: int,
+    max_tokens: int,
+    depth: int = 1,
+    is_text: bool = False,
+) -> list[Piece]:
+    ink = _ink_rows(crop)
+    if not ink.any():
+        return []
+    spans = _bands_with_ink(crop.width, crop.height, band_budget, ink)
+    subs = [
+        crop.crop((0, a, crop.width, b))
+        for a, b in spans
+        if ink[a:b].any()
+    ]
+    if not subs:
+        return []
+    recs = await asyncio.gather(*(
+        asyncio.wrap_future(
+            engine.submit(
+                sub,
+                task,
+                max_tokens,
+                retry=False,
+                max_pixels=text_pixel_budget(sub.size) if is_text else None,
+            )
+        )
+        for sub in subs
+    ))
+    pieces: list[Piece] = []
+    for sub, rec in zip(subs, recs):
         if (rec.looped or rec.truncated) and depth > 0 and sub.height > MIN_HALVE_HEIGHT:
-            more, w = await _read(engine, sub, task, sub.width * sub.height // 2 + sub.width,
-                                  max_tokens, depth - 1)
+            more = await _read(
+                engine,
+                sub,
+                task,
+                sub.width * sub.height // 2 + sub.width,
+                max_tokens,
+                depth - 1,
+                is_text=is_text,
+            )
             for p in more:
                 p.halved = True
-            pieces += more
-            wasted += rec.seconds + w
+            pieces.extend(more)
         else:
             pieces.append(Piece(task, rec, sub.size))
-    return pieces, wasted
+    return pieces
 
 
 def _region_markdown(kind: str, pieces: list[Piece]) -> str:
@@ -171,33 +260,67 @@ def _region_markdown(kind: str, pieces: list[Piece]) -> str:
     return text
 
 
-async def read_page(engine, img: Image.Image, blocks: list[dict], max_tokens: int) -> dict:
+async def read_page(
+    engine,
+    img: Image.Image,
+    blocks: list[dict],
+    max_tokens: int,
+    words: list[tuple[str, list[float]]] | None = None,
+    fast_digital: bool = False,
+) -> dict:
     """Read a page region by region. Returns fields shaped like a whole-page result."""
-    out_md, raws, regions_info = [], [], []
-    ptok = gen = 0
-    seconds = 0.0
-    looped = truncated = halved = stray = False
-    for reg in plan(blocks):
+    t0 = time.monotonic()
+    planned = plan(blocks)
+
+    async def run_region(reg: Region):
         x0, y0, x1, y1 = reg.box
-        crop = img.crop((max(0, x0 - PAD), max(0, y0 - PAD),
-                         min(img.width, x1 + PAD), min(img.height, y1 + PAD)))
+        cbox = [max(0, x0 - PAD), max(0, y0 - PAD),
+                min(img.width, x1 + PAD), min(img.height, y1 + PAD)]
+        crop = img.crop(tuple(cbox))
+        if (
+            fast_digital
+            and words
+            and reg.kind == "text"
+            and "formula" not in reg.labels
+        ):
+            rwords = documents.words_in_box(words, cbox, pad=2.0)
+            if rwords:
+                md = documents.words_to_markdown(rwords)
+                return reg, [], md, md
         task = "table" if reg.kind == "table" else "ocr"
         budget = FIGURE_MAX_PIXELS if reg.kind == "figure" else MAX_PIXELS
-        pieces, wasted = await _read(engine, crop, task, budget, max_tokens)
-        md = _region_markdown(reg.kind, pieces)
+        pieces = await _read(
+            engine, crop, task, budget, max_tokens, is_text=(reg.kind == "text")
+        )
+        return reg, pieces, _region_markdown(reg.kind, pieces), None
+
+    region_outs = await asyncio.gather(*(run_region(reg) for reg in planned))
+
+    out_md, raws, regions_info = [], [], []
+    ptok = gen = 0
+    looped = truncated = halved = stray = False
+    for reg, pieces, md, digital_raw in region_outs:
         if md:
             out_md.append(md)
-        raws += [p.rec.raw for p in pieces]
+        if digital_raw is not None:
+            raws.append(digital_raw)
+            regions_info.append({
+                "kind": reg.kind, "box": reg.box, "labels": reg.labels,
+                "reads": 0, "looped": False, "source": "pdf_text_layer",
+            })
+            continue
+        raws.extend(p.rec.raw for p in pieces)
         ptok += sum(p.rec.prompt_tokens for p in pieces)
         gen += sum(p.rec.generated_tokens for p in pieces)
-        seconds += wasted + sum(p.rec.seconds for p in pieces)
         reg_looped = any(p.rec.looped for p in pieces)
         looped |= reg_looped
         truncated |= any(p.rec.truncated for p in pieces)
         halved |= any(p.halved for p in pieces)
         stray |= any(postprocess.LOC.search(p.rec.raw) for p in pieces if p.task != "spotting")
-        regions_info.append({"kind": reg.kind, "box": reg.box, "labels": reg.labels,
-                             "reads": len(pieces), "looped": reg_looped})
+        regions_info.append({
+            "kind": reg.kind, "box": reg.box, "labels": reg.labels,
+            "reads": len(pieces), "looped": reg_looped,
+        })
     return {
         "markdown": "\n\n".join(out_md),
         "raw": "\n\n".join(raws),
@@ -207,6 +330,6 @@ async def read_page(engine, img: Image.Image, blocks: list[dict], max_tokens: in
         "truncated": truncated and not looped,
         "looped": looped,
         "retried": halved,
-        "seconds": round(seconds, 2),
+        "seconds": round(time.monotonic() - t0, 2),
         "regions": regions_info,
     }

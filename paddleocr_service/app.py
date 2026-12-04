@@ -17,7 +17,7 @@ from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from . import documents, postprocess, regions, tooltext, verify
 from . import review as review_page
-from .engine import PROMPTS, Engine
+from .engine import DEFAULT_BATCH_SIZE, PROMPTS, Engine
 
 MODELS_DIR = os.path.expanduser("~/.local/share/paddleocr-service/models")
 DEFAULT_MODEL = os.path.join(MODELS_DIR, "PaddleOCR-VL-1.8-8bit")
@@ -26,7 +26,10 @@ REST_MAX_PAGES = 200
 # Stop starting new pages after this many seconds; the rest is returned as next_pages.
 # Keeps one MCP call well inside client timeouts (Oh My Pi: 900 s). 0 = no limit.
 TIME_BUDGET = float(os.environ.get("PADDLEOCR_TIME_BUDGET", "600"))
-USE_LAYOUT = os.environ.get("PADDLEOCR_LAYOUT", "1") not in ("0", "false", "off")
+USE_LAYOUT = os.environ.get("PADDLEOCR_LAYOUT", "1").lower() not in ("0", "false", "off")
+FAST_DIGITAL = os.environ.get("PADDLEOCR_FAST_DIGITAL", "0").lower() in ("1", "true", "yes", "on")
+PRELOAD = os.environ.get("PADDLEOCR_PRELOAD", "0").lower() in ("1", "true", "yes", "on")
+BATCH_SIZE = max(1, int(os.environ.get("PADDLEOCR_BATCH_SIZE", str(DEFAULT_BATCH_SIZE))))
 SELF_URL = os.environ.get("PADDLEOCR_URL", "http://127.0.0.1:8090").rstrip("/")
 READ_TIMEOUT = 15  # s; a read blocked by macOS privacy protection never returns
 
@@ -35,7 +38,109 @@ engine = Engine(
     idle_unload=float(os.environ.get("PADDLEOCR_IDLE_UNLOAD", "900")),
     job_timeout=float(os.environ.get("PADDLEOCR_JOB_TIMEOUT", "300")),
     layout_path=os.environ.get("PADDLEOCR_LAYOUT_MODEL", DEFAULT_LAYOUT_MODEL),
+    batch_size=BATCH_SIZE,
+    preload=PRELOAD,
 )
+
+
+def _spotting_budget(fields: dict, max_tokens: int) -> int:
+    floor = max(max_tokens, 4096)
+    gen = fields.get("generated_tokens") or 0
+    if gen > 0 and not fields.get("truncated") and not fields.get("looped"):
+        return min(floor, max(768, gen * 4 + 512))
+    return floor
+
+
+async def _parse_page(
+    pg: documents.Page,
+    blocks: list[dict] | None,
+    task: str,
+    max_tokens: int,
+    route: bool,
+    layout_seconds: float,
+    fast_digital: bool,
+) -> dict:
+    img = pg.image
+    # Opt-in digital PDF fast path: plain-text pages with a PDF text layer skip the VLM.
+    if (
+        fast_digital
+        and task == "ocr"
+        and pg.words is not None
+        and (not route or regions.is_plain_text_blocks(blocks or []))
+    ):
+        td = time.monotonic()
+        md = documents.words_to_markdown(pg.words, blocks)
+        return {
+            "markdown": md,
+            "raw": md,
+            "stray_loc_tokens": False,
+            "prompt_tokens": 0,
+            "generated_tokens": 0,
+            "truncated": False,
+            "looped": False,
+            "retried": False,
+            "seconds": round(layout_seconds + (time.monotonic() - td), 2),
+            "source": "pdf_text_layer",
+        }
+
+    if blocks and regions.needs_routing(blocks):
+        fields = await regions.read_page(
+            engine, img, blocks, max_tokens, words=pg.words, fast_digital=fast_digital
+        )
+        fields["seconds"] = round(fields["seconds"] + layout_seconds, 2)
+        return fields
+
+    if route and not blocks and not regions.has_ink(img):
+        return {
+            "markdown": "",
+            "raw": "",
+            "stray_loc_tokens": False,
+            "prompt_tokens": 0,
+            "generated_tokens": 0,
+            "truncated": False,
+            "looped": False,
+            "retried": False,
+            "seconds": round(layout_seconds, 2),
+        }
+
+    sub_img, px_budget = img, None
+    if task == "ocr" and blocks:
+        cbox = regions.content_box(blocks, img.size, pg.words)
+        if cbox is not None:
+            sub_img = img.crop(tuple(cbox))
+            px_budget = regions.text_pixel_budget(sub_img.size)
+
+    rec = await asyncio.wrap_future(
+        engine.submit(sub_img, task, max_tokens, max_pixels=px_budget)
+    )
+    return {
+        **postprocess.render(task, rec.raw, *img.size),
+        "raw": rec.raw,
+        "prompt_tokens": rec.prompt_tokens,
+        "generated_tokens": rec.generated_tokens,
+        "truncated": rec.truncated,
+        "looped": rec.looped,
+        "retried": rec.retried,
+        "seconds": round(rec.seconds + (layout_seconds if route else 0.0), 2),
+    }
+
+
+def _verify_chunk(
+    chunk_pages: list[documents.Page], fields_list: list[dict], task: str
+) -> list[dict | None]:
+    if task == "spotting":
+        return [None] * len(chunk_pages)
+    return [
+        verify.compare(fields["markdown"], pg.words) if pg.words is not None else None
+        for pg, fields in zip(chunk_pages, fields_list)
+    ]
+
+
+def _build_and_save_review(
+    name: str, task: str, for_review: list[dict], seconds: float
+):
+    html = review_page.build(name, task, for_review, seconds)
+    return review_page.save(name, html)
 
 
 async def parse(
@@ -50,61 +155,116 @@ async def parse(
     base_url: str = "",
     layout: bool = True,
     time_budget: float = TIME_BUDGET,
+    fast_digital: bool = FAST_DIGITAL,
 ) -> dict:
     if task not in PROMPTS:
         raise ValueError(f"unknown task {task!r}; expected one of {sorted(PROMPTS)}")
     t0 = time.time()
-    total, loaded, remaining = await asyncio.to_thread(
-        documents.load_pages, data, name, pages, max_pages, crop
+    src = await asyncio.to_thread(
+        documents.DocumentSource, data, name, pages, max_pages, crop
     )
-    # Pages with tables/figures are read region by region (see regions.py).
-    route = task == "ocr" and not crop and layout and USE_LAYOUT and engine.has_layout
-    results, for_review = [], []
-    for i, pg in enumerate(loaded):
-        if time_budget and results and time.time() - t0 > time_budget:
-            remaining = [p.number for p in loaded[i:]] + list(remaining)
-            break
-        img = pg.image
-        blocks = None
-        if route:
-            tl = time.time()
-            blocks = await asyncio.wrap_future(engine.submit_layout(img))
-            tl = time.time() - tl
-        if blocks and regions.needs_routing(blocks):
-            fields = await regions.read_page(engine, img, blocks, max_tokens)
-            fields["seconds"] = round(fields["seconds"] + tl, 2)
-        else:
-            rec = await asyncio.wrap_future(engine.submit(img, task, max_tokens))
-            fields = {
-                **postprocess.render(task, rec.raw, *img.size),
-                "raw": rec.raw,
-                "prompt_tokens": rec.prompt_tokens,
-                "generated_tokens": rec.generated_tokens,
-                "truncated": rec.truncated,
-                "looped": rec.looped,
-                "retried": rec.retried,
-                "seconds": rec.seconds,
-            }
-        entry = {
-            "page": pg.number,
-            "width": img.size[0],
-            "height": img.size[1],
-            **fields,
-            "verification": verify.compare(fields["markdown"], pg.words)
-            if pg.words is not None and task != "spotting" else None,
-        }
-        results.append(entry)
-        if review:
-            if task == "spotting":
-                lines = fields["items"]
-            elif pg.words is not None:
-                # the PDF's own text already gives line positions: skip the extra model pass
-                lines = documents.text_layer_lines(pg.words)
-            else:
-                spot = await asyncio.wrap_future(engine.submit(img, "spotting", max(max_tokens, 4096)))
-                lines = postprocess.spotting_items(spot.raw, *img.size)
-            for_review.append({**entry, "image": img, "lines": lines,
-                               "lines_from_pdf": task != "spotting" and pg.words is not None})
+    try:
+        total = src.total
+        selected_count = len(src.selected)
+        remaining = list(src.remaining)
+        # Pages with tables/figures are read region by region (see regions.py).
+        route = task == "ocr" and not crop and layout and USE_LAYOUT and engine.has_layout
+        results, for_review = [], []
+        chunk_size = engine.batch_size
+
+        # Prefetch the first slice of pages, then pipeline CPU rendering with GPU execution.
+        next_slice_task = (
+            asyncio.create_task(asyncio.to_thread(src.load_slice, 0, chunk_size))
+            if selected_count > 0
+            else None
+        )
+
+        for start in range(0, selected_count, chunk_size):
+            if time_budget and results and time.time() - t0 > time_budget:
+                if next_slice_task is not None:
+                    await next_slice_task
+                remaining = src.selected[start:] + remaining
+                break
+
+            chunk_pages = await next_slice_task if next_slice_task is not None else []
+            nxt_start = start + chunk_size
+            next_slice_task = (
+                asyncio.create_task(
+                    asyncio.to_thread(src.load_slice, nxt_start, nxt_start + chunk_size)
+                )
+                if nxt_start < selected_count
+                else None
+            )
+
+            blocks_list: list[list[dict] | None] = [None] * len(chunk_pages)
+            tl_each = 0.0
+            if route and chunk_pages:
+                tl = time.time()
+                blocks_list = await asyncio.wrap_future(
+                    engine.submit_layout_batch([pg.image for pg in chunk_pages])
+                )
+                tl_each = (time.time() - tl) / len(chunk_pages)
+
+            fields_list = await asyncio.gather(*(
+                _parse_page(pg, blks, task, max_tokens, route, tl_each, fast_digital)
+                for pg, blks in zip(chunk_pages, blocks_list)
+            ))
+            verifications = await asyncio.to_thread(
+                _verify_chunk, chunk_pages, fields_list, task
+            )
+
+            spot_map: dict[int, object] = {}
+            if review and task != "spotting":
+                spot_idxs = [
+                    idx for idx, (pg, fields) in enumerate(zip(chunk_pages, fields_list))
+                    if pg.words is None
+                    and (fields.get("generated_tokens", 0) > 0 or fields["markdown"].strip())
+                ]
+                if spot_idxs:
+                    spot_recs = await asyncio.gather(*(
+                        asyncio.wrap_future(
+                            engine.submit(
+                                chunk_pages[idx].image,
+                                "spotting",
+                                _spotting_budget(fields_list[idx], max_tokens),
+                            )
+                        )
+                        for idx in spot_idxs
+                    ))
+                    spot_map = dict(zip(spot_idxs, spot_recs))
+
+            for idx, (pg, fields, ver) in enumerate(
+                zip(chunk_pages, fields_list, verifications)
+            ):
+                img = pg.image
+                entry = {
+                    "page": pg.number,
+                    "width": img.size[0],
+                    "height": img.size[1],
+                    **fields,
+                    "verification": ver,
+                }
+                results.append(entry)
+                if review:
+                    if task == "spotting":
+                        lines = fields["items"]
+                    elif pg.words is not None:
+                        lines = documents.text_layer_lines(pg.words)
+                    elif idx in spot_map:
+                        lines = postprocess.spotting_items(spot_map[idx].raw, *img.size)
+                    else:
+                        lines = []
+                    for_review.append({
+                        **entry,
+                        "image": img,
+                        "lines": lines,
+                        "lines_from_pdf": task != "spotting" and pg.words is not None,
+                    })
+    finally:
+        if next_slice_task is not None and not next_slice_task.done():
+            await asyncio.gather(next_slice_task, return_exceptions=True)
+        await asyncio.to_thread(src.close)
+
     result = {
         "file": name,
         "task": task,
@@ -114,11 +274,12 @@ async def parse(
     }
     if remaining:
         result["remaining_pages"] = documents.format_pages(remaining)
-        result["next_pages"] = documents.format_pages(remaining[:len(loaded)])
-        result["stopped_by"] = "time_budget" if len(results) < len(loaded) else "max_pages"
+        result["next_pages"] = documents.format_pages(remaining[:selected_count])
+        result["stopped_by"] = "time_budget" if len(results) < selected_count else "max_pages"
     if review:
-        html = review_page.build(name, task, for_review, result["seconds"])
-        path = await asyncio.to_thread(review_page.save, name, html)
+        path = await asyncio.to_thread(
+            _build_and_save_review, name, task, for_review, result["seconds"]
+        )
         result["review_path"] = str(path)
         result["review_url"] = f"{base_url}/review/{path.name}"
     return result
@@ -149,11 +310,14 @@ async def parse_document(
     output_path: str | None = None,
     max_tokens: int = 4096,
     review: bool = False,
+    fast_digital: bool = False,
 ) -> str:
     try:
         data, name = await read_path(path)
-        result = await parse(data, name, task, pages, crop, max_tokens, tooltext.MCP_MAX_PAGES,
-                             review=review, base_url=SELF_URL)
+        result = await parse(
+            data, name, task, pages, crop, max_tokens, tooltext.MCP_MAX_PAGES,
+            review=review, base_url=SELF_URL, fast_digital=fast_digital or FAST_DIGITAL,
+        )
         return tooltext.format_tool_result(result, output_path)
     except (ValueError, OSError) as e:
         raise ToolError(str(e)) from e
@@ -169,6 +333,7 @@ async def health(request: Request) -> JSONResponse:
         "model": engine.model_path,
         "model_loaded": engine.loaded,
         "layout_model": engine.layout_path if engine.has_layout else None,
+        "batch_size": engine.batch_size,
         "tasks": sorted(PROMPTS),
     })
 
@@ -196,7 +361,7 @@ async def rest_parse(request: Request) -> JSONResponse:
             data, name = await upload.read(), upload.filename or "upload"
             args = {k: form.get(k) for k in
                     ("task", "pages", "crop", "max_tokens", "max_pages", "format", "review",
-                     "layout", "time_budget")}
+                     "layout", "time_budget", "fast_digital")}
         else:
             args = await request.json()
             if "path" not in args:
@@ -217,6 +382,7 @@ async def rest_parse(request: Request) -> JSONResponse:
             layout=_flag(args.get("layout"), True),
             time_budget=float(args["time_budget"]) if args.get("time_budget") not in (None, "")
             else TIME_BUDGET,
+            fast_digital=_flag(args.get("fast_digital"), FAST_DIGITAL),
         )
         if (args.get("format") or "json") == "markdown":
             return JSONResponse({

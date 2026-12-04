@@ -84,23 +84,32 @@ def _text_layer_words(page, scale: float) -> list[tuple[str, list[float]]] | Non
     tp = page.get_textpage()
     try:
         n = tp.count_chars()
+        if n < MIN_TEXT_LAYER_CHARS:
+            return None
+        full_text = tp.get_text_bounded()
+        if len(full_text) != n:
+            full_text = "".join(tp.get_text_range(i, 1) for i in range(n))
         height = page.get_height()
         words: list[tuple[str, list[float]]] = []
-        cur, box = [], None
+        cur: list[str] = []
+        box: list[float] | None = None
+
         def flush():
             nonlocal cur, box
-            if cur:
+            if cur and box is not None:
                 words.append(("".join(cur), [round(v, 1) for v in box]))
             cur, box = [], None
-        for i in range(n):
-            ch = tp.get_text_range(i, 1)
-            if not ch or ch.isspace():
+
+        for i, ch in enumerate(full_text):
+            if not ch or ch.isspace() or ch == "\x00":
                 flush()
                 continue
             l, b, r, t = tp.get_charbox(i)
             px = [l * scale, (height - t) * scale, r * scale, (height - b) * scale]
-            box = px if box is None else [min(box[0], px[0]), min(box[1], px[1]),
-                                          max(box[2], px[2]), max(box[3], px[3])]
+            box = px if box is None else [
+                min(box[0], px[0]), min(box[1], px[1]),
+                max(box[2], px[2]), max(box[3], px[3]),
+            ]
             cur.append(ch)
         flush()
     finally:
@@ -135,6 +144,139 @@ def text_layer_lines(words: list[tuple[str, list[float]]]) -> list[dict]:
     return lines
 
 
+def words_in_box(
+    words: list[tuple[str, list[float]]],
+    box: list[int] | list[float],
+    pad: float = 6.0,
+) -> list[tuple[str, list[float]]]:
+    """Words whose center lies within `box` (expanded by `pad` px)."""
+    x0, y0, x1, y1 = box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad
+    out = []
+    for text, wb in words:
+        cx, cy = (wb[0] + wb[2]) * 0.5, (wb[1] + wb[3]) * 0.5
+        if x0 <= cx <= x1 and y0 <= cy <= y1:
+            out.append((text, wb))
+    return out
+
+
+def words_to_markdown(
+    words: list[tuple[str, list[float]]],
+    blocks: list[dict] | None = None,
+) -> str:
+    """Build reading-order Markdown directly from PDF text-layer words."""
+    if not words:
+        return ""
+    if not blocks:
+        return "\n".join(l["text"] for l in text_layer_lines(words))
+
+    used = [False] * len(words)
+    sections: list[str] = []
+    for b in blocks:
+        bx0, by0, bx1, by1 = b["box"]
+        x0, y0, x1, y1 = bx0 - 6.0, by0 - 6.0, bx1 + 6.0, by1 + 6.0
+        bwords = []
+        for idx, (text, wb) in enumerate(words):
+            if used[idx]:
+                continue
+            cx, cy = (wb[0] + wb[2]) * 0.5, (wb[1] + wb[3]) * 0.5
+            if x0 <= cx <= x1 and y0 <= cy <= y1:
+                used[idx] = True
+                bwords.append((text, wb))
+        if not bwords:
+            continue
+        lines = [l["text"] for l in text_layer_lines(bwords)]
+        chunk = "\n".join(lines).strip()
+        if not chunk:
+            continue
+        label = b.get("label", "")
+        if label == "doc_title" and len(lines) <= 3:
+            chunk = "# " + " ".join(lines)
+        elif label in ("paragraph_title", "section_title") and len(lines) <= 2:
+            chunk = "## " + " ".join(lines)
+        sections.append(chunk)
+
+    leftover = [w for idx, w in enumerate(words) if not used[idx]]
+    if leftover:
+        extra = "\n".join(l["text"] for l in text_layer_lines(leftover)).strip()
+        if extra:
+            sections.append(extra)
+    return "\n\n".join(sections)
+
+
+class DocumentSource:
+    """Lazy page loader so large PDFs render chunk-by-chunk instead of all up front."""
+
+    def __init__(
+        self,
+        data: bytes,
+        name: str = "",
+        pages: str | None = None,
+        max_pages: int | None = None,
+        crop: list[float] | None = None,
+    ):
+        if crop is not None:
+            _validate_crop(crop)
+        self.name = name
+        self.crop = crop
+        self._is_pdf = _is_pdf(data, name)
+        self._pdf = None
+        self._frames: list[Image.Image] | None = None
+
+        try:
+            if self._is_pdf:
+                import pypdfium2 as pdfium
+
+                with _pdfium_lock:
+                    self._pdf = pdfium.PdfDocument(data)
+                    self.total = len(self._pdf)
+            else:
+                with Image.open(io.BytesIO(data)) as im:
+                    self._frames = [f.convert("RGB") for f in ImageSequence.Iterator(im)]
+                self.total = len(self._frames)
+        except Exception as e:
+            self.close()
+            raise DocumentError(f"cannot open {name or 'document'} as PDF or image: {e}") from e
+
+        selected = parse_pages(pages, self.total)
+        self.remaining: list[int] = []
+        if max_pages is not None and len(selected) > max_pages:
+            selected, self.remaining = selected[:max_pages], selected[max_pages:]
+        self.selected = selected
+
+    def load_slice(self, start: int, stop: int) -> list[Page]:
+        nums = self.selected[start:stop]
+        if not nums:
+            return []
+        out: list[Page] = []
+        if self._is_pdf:
+            scale = PDF_DPI / 72
+            with _pdfium_lock:
+                if self._pdf is None:
+                    return []
+                for p in nums:
+                    page = self._pdf[p - 1]
+                    img = page.render(scale=scale).to_pil().convert("RGB")
+                    out.append(Page(p, img, _text_layer_words(page, scale)))
+        else:
+            out = [Page(p, self._frames[p - 1]) for p in nums]
+        if self.crop:
+            out = [_crop_page(pg, self.crop) for pg in out]
+        return out
+
+    def close(self) -> None:
+        if self._pdf is not None:
+            with _pdfium_lock:
+                self._pdf.close()
+            self._pdf = None
+        self._frames = None
+
+    def __enter__(self) -> DocumentSource:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
 def load_pages(
     data: bytes,
     name: str = "",
@@ -149,35 +291,17 @@ def load_pages(
 
     `crop` = [x0, y0, x1, y1] as fractions (0-1) of the page, applied to every page.
     """
-    try:
-        total = page_count(data, name)
-    except Exception as e:  # pdfium / PIL decode errors
-        raise DocumentError(f"cannot open {name or 'document'} as PDF or image: {e}") from e
-    selected = parse_pages(pages, total)
-    remaining: list[int] = []
-    if max_pages is not None and len(selected) > max_pages:
-        selected, remaining = selected[:max_pages], selected[max_pages:]
-    out: list[Page] = []
-    if _is_pdf(data, name):
-        import pypdfium2 as pdfium
+    with DocumentSource(data, name, pages, max_pages, crop) as src:
+        return src.total, src.load_slice(0, len(src.selected)), src.remaining
 
-        scale = PDF_DPI / 72
-        with _pdfium_lock:
-            doc = pdfium.PdfDocument(data)
-            try:
-                for p in selected:
-                    page = doc[p - 1]
-                    img = page.render(scale=scale).to_pil().convert("RGB")
-                    out.append(Page(p, img, _text_layer_words(page, scale)))
-            finally:
-                doc.close()
-    else:
-        with Image.open(io.BytesIO(data)) as im:
-            frames = [f.convert("RGB") for f in ImageSequence.Iterator(im)]
-        out = [Page(p, frames[p - 1]) for p in selected]
-    if crop:
-        out = [_crop_page(pg, crop) for pg in out]
-    return total, out, remaining
+
+def _validate_crop(box: list[float]) -> tuple[float, float, float, float]:
+    if len(box) != 4:
+        raise ValueError("crop must be [x0, y0, x1, y1] as fractions of the page")
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+        raise ValueError("crop values must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+    return x0, y0, x1, y1
 
 
 def _crop_page(pg: Page, box: list[float]) -> Page:
@@ -195,11 +319,7 @@ def _crop_page(pg: Page, box: list[float]) -> Page:
 
 
 def _crop(img: Image.Image, box: list[float]) -> Image.Image:
-    if len(box) != 4:
-        raise ValueError("crop must be [x0, y0, x1, y1] as fractions of the page")
-    x0, y0, x1, y1 = (float(v) for v in box)
-    if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
-        raise ValueError("crop values must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+    x0, y0, x1, y1 = _validate_crop(box)
     w, h = img.size
     return img.crop((round(x0 * w), round(y0 * h), round(x1 * w), round(y1 * h)))
 

@@ -40,6 +40,10 @@ TOOL_DOC = """Parse a PDF or image file with PaddleOCR-VL and return Markdown.
         max_tokens: Generation budget per page (default 4096).
         review: Also build an HTML review page (scan with line boxes next to the text,
             differences marked) and return its URL. Adds a second model pass per page.
+        fast_digital: When True, use a digital PDF's own text layer directly for plain
+            text (guided by layout reading order) and run the VLM only on tables,
+            figures, formulas, or pages without a text layer. Default False (always
+            run OCR and verify against the PDF text layer).
 
     PDFs that contain their own text are checked against it automatically; the
     result starts with a per-page match summary. Report any differences to the user.

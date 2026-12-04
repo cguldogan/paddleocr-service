@@ -103,10 +103,10 @@ curl -s localhost:8090/v1/parse -H 'content-type: application/json' \
   -d '{"path":"/abs/report.pdf","pages":"1","task":"table","crop":[0.05,0.30,0.95,0.43]}'
 ```
 
-Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`), `review` (`true` for a review page).
+Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`), `review` (`true` for a review page), `fast_digital` (`true` to use a digital PDF's own text layer for plain text and run the VLM only on tables, figures, formulas, or scans; default `false`).
 Unreadable or corrupt files return HTTP 400 with an `error` message.
 The JSON response has one entry per page with `markdown`, `raw`, token counts, `truncated` and `stray_loc_tokens`.
-Requests are processed one page at a time on a single MLX thread.
+Pages and region bands are batched (default batch size 4) on a single MLX thread.
 
 ## MCP
 
@@ -134,7 +134,7 @@ Oh My Pi uses the same proxy, configured in `~/.omp/agent/mcp.json`:
   "timeout": 900000}}}
 ```
 
-`parse_document(path, task="ocr", pages=None, crop=None, output_path=None, max_tokens=4096, review=False)`.
+`parse_document(path, task="ocr", pages=None, crop=None, output_path=None, max_tokens=4096, review=False, fast_digital=False)`.
 It handles at most 30 pages per call. Results longer than 30k characters are written to
 `~/.local/share/paddleocr-service/results/` and the tool returns the path plus a preview.
 `output_path` must be an absolute `.md`, `.json` or `.txt` path.
@@ -147,7 +147,7 @@ It handles at most 30 pages per call. Results longer than 30k characters are wri
 | Log | `~/Library/Logs/paddleocr-service/service.log` |
 | Model | `~/.local/share/paddleocr-service/models/PaddleOCR-VL-1.8-8bit` (from `mlx-community/PaddleOCR-VL-1.8-8bit`) |
 | Layout model | `~/.local/share/paddleocr-service/models/PP-DocLayoutV3-mlx`, converted from `PaddlePaddle/PP-DocLayoutV3_safetensors` by `install.sh` (`python -m mlx_vlm.models.pp_doclayout_v3.convert`). Without it, pages are read whole. |
-| Env | `PADDLEOCR_MODEL`, `PADDLEOCR_LAYOUT_MODEL`, `PADDLEOCR_LAYOUT` (0 = off), `PADDLEOCR_TIME_BUDGET` (s, default 600), `PADDLEOCR_IDLE_UNLOAD` (s), `PADDLEOCR_JOB_TIMEOUT` (s) |
+| Env | `PADDLEOCR_MODEL`, `PADDLEOCR_LAYOUT_MODEL`, `PADDLEOCR_LAYOUT` (0 = off), `PADDLEOCR_BATCH_SIZE` (default 4), `PADDLEOCR_FAST_DIGITAL` (1 = default `fast_digital=true`), `PADDLEOCR_PRELOAD` (1 = load models at startup), `PADDLEOCR_TIME_BUDGET` (s, default 600), `PADDLEOCR_IDLE_UNLOAD` (s, default 900; 0 = keep loaded), `PADDLEOCR_JOB_TIMEOUT` (s) |
 
 One request stops starting new pages after `PADDLEOCR_TIME_BUDGET` seconds (REST: `time_budget`, 0 = no limit)
 and returns the rest as `remaining_pages`/`next_pages` with `stopped_by: "time_budget"`, so an MCP call stays

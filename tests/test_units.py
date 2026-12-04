@@ -221,3 +221,87 @@ def test_regions_table_bands_join_into_one_table():
     # the figure note is not counted as OCR text by the check
     v = verify.compare(fig, [("Axis", [0, 0, 1, 1]), ("1", [0, 0, 1, 1])])
     assert v["status"] == "match", v
+
+
+def test_find_loop_spotting_drifting_loc_and_long_periods():
+    from paddleocr_service.engine import find_loop
+
+    # Distinct spotting lines with 8 LOC tokens each must NOT trigger a loop
+    distinct = "\n".join(
+        f"Row {i} text<|LOC_100|><|LOC_{100 + i * 20}|><|LOC_500|><|LOC_{100 + i * 20}|>"
+        f"<|LOC_500|><|LOC_{115 + i * 20}|><|LOC_100|><|LOC_{115 + i * 20}|>"
+        for i in range(12)
+    )
+    assert find_loop(distinct) is None
+
+    # Drifting coordinates (crossing 2-digit -> 3-digit LOC numbers) on a repeated line MUST trigger
+    head = "Title<|LOC_80|><|LOC_50|><|LOC_400|><|LOC_50|><|LOC_400|><|LOC_70|><|LOC_80|><|LOC_70|>\n"
+    drifting = "\n".join(
+        f"Stuck label<|LOC_98|><|LOC_{95 + i}|><|LOC_300|><|LOC_{95 + i}|>"
+        f"<|LOC_300|><|LOC_{110 + i}|><|LOC_98|><|LOC_{110 + i}|>"
+        for i in range(8)
+    )
+    at = find_loop(head + drifting)
+    assert at is not None
+    kept = (head + drifting)[:at]
+    assert kept.startswith("Title") and kept.count("Stuck label") == 1
+    assert "<|LOC_" not in kept.split("Stuck label")[1] or kept.rstrip().endswith("|>")
+
+    # Long (>160 char) repeated row is caught, while space-aligned columns do not false-positive
+    long_row = "| " + " | ".join(f"col_{j:02d}_value" for j in range(16)) + " |\n"
+    assert len(long_row) > 200
+    assert find_loop("Intro\n" + long_row * 7) is not None
+    assert find_loop("ColA" + " " * 90 + "ColB\nNext line") is None
+    assert find_loop("prefix " + "0" * 45) is not None
+
+
+def test_document_source_slices_and_words_to_markdown():
+    data = (FIX / "sample.pdf").read_bytes()
+    with documents.DocumentSource(data, "sample.pdf", None, max_pages=2) as src:
+        assert src.total == 3 and src.selected == [1, 2] and src.remaining == [3]
+        p1 = src.load_slice(0, 1)
+        p2 = src.load_slice(1, 2)
+        assert [p.number for p in p1] == [1] and [p.number for p in p2] == [2]
+
+    ddata = (FIX / "digital_report.pdf").read_bytes()
+    _, [pg], _ = documents.load_pages(ddata, "digital_report.pdf", "1")
+    blocks = [
+        {"label": "doc_title", "box": [0, 0, pg.image.width, 220]},
+        {"label": "text", "box": [0, 220, pg.image.width, pg.image.height]},
+    ]
+    md = documents.words_to_markdown(pg.words, blocks)
+    assert md.startswith("# ")
+    assert verify.compare(md, pg.words)["status"] == "match"
+
+
+def test_content_box_and_text_pixel_budget():
+    from paddleocr_service import regions
+
+    # Half-filled page crops to content + words without losing any word
+    blocks = [{"label": "text", "box": [150, 100, 1450, 950]}]
+    words = [("FooterNote", [160.0, 1050.0, 320.0, 1080.0])]
+    cbox = regions.content_box(blocks, (1653, 2339), words)
+    assert cbox is not None and cbox[3] >= 1080
+    # Almost-full page returns None to skip redundant crop
+    full_blocks = [{"label": "text", "box": [20, 20, 1630, 2310]}]
+    assert regions.content_box(full_blocks, (1653, 2339)) is None
+    # Quarter-page crop gets proportional budget < MAX_PIXELS, full page clamps to MAX_PIXELS
+    q = regions.text_pixel_budget((1400, 500))
+    assert regions.MIN_PIXELS <= q < regions.MAX_PIXELS
+    assert regions.text_pixel_budget((1653, 2339)) == regions.MAX_PIXELS
+
+
+def test_fast_digital_parse_without_vlm():
+    import asyncio
+    from paddleocr_service import app
+
+    ddata = (FIX / "digital_report.pdf").read_bytes()
+    res = asyncio.run(
+        app.parse(ddata, "digital_report.pdf", layout=False, fast_digital=True)
+    )
+    [pg] = res["pages"]
+    assert pg["source"] == "pdf_text_layer"
+    assert pg["generated_tokens"] == 0
+    assert pg["verification"]["status"] == "match"
+    assert app._spotting_budget({"generated_tokens": 250, "truncated": False, "looped": False}, 4096) == 1512
+    assert app._spotting_budget({"generated_tokens": 4096, "truncated": True, "looped": False}, 4096) == 4096

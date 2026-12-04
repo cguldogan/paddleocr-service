@@ -24,6 +24,14 @@ from .documents import read_path
 SERVICE = os.environ.get("PADDLEOCR_URL", "http://127.0.0.1:8090").rstrip("/")
 
 mcp = MCPServer(name="paddleocr", instructions=tooltext.INSTRUCTIONS)
+_client: httpx.AsyncClient | None = None
+
+
+def _http_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None))
+    return _client
 
 
 @mcp.tool(description=tooltext.TOOL_DOC)
@@ -35,6 +43,7 @@ async def parse_document(
     output_path: str | None = None,
     max_tokens: int = 4096,
     review: bool = False,
+    fast_digital: bool = False,
 ) -> str:
     try:
         data, name = read_path(path)
@@ -45,11 +54,14 @@ async def parse_document(
         form["pages"] = pages
     if review:
         form["review"] = "true"
+    if fast_digital:
+        form["fast_digital"] = "true"
     if crop:
         form["crop"] = json.dumps(crop)
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None)) as client:
-            r = await client.post(f"{SERVICE}/v1/parse", data=form, files={"file": (name, data)})
+        r = await _http_client().post(
+            f"{SERVICE}/v1/parse", data=form, files={"file": (name, data)}
+        )
     except httpx.HTTPError as e:
         raise ToolError(
             f"PaddleOCR service at {SERVICE} is not reachable ({e.__class__.__name__}). "

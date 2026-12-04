@@ -159,23 +159,33 @@ def _reconcile(missing: Counter, extra: Counter) -> None:
         _split_cancel(missing, extra, sep)
     _split_cancel(missing, extra, SEP)
 
-    def by_key(c: Counter) -> dict:
-        d: dict = {}
-        for t in c:
-            d.setdefault(_key(t), []).append(t)
-        return d
-
     for src, dst in ((missing, extra), (extra, missing)):
+        idx: dict[str, list[str]] = {}
+        for t in dst:
+            idx.setdefault(_key(t), []).append(t)
+
+        def take_dst(t: str, _dst=dst, _idx=idx) -> None:
+            _dst[t] -= 1
+            if _dst[t] <= 0:
+                del _dst[t]
+                kt = _key(t)
+                lst = _idx.get(kt)
+                if lst:
+                    lst.remove(t)
+                    if not lst:
+                        del _idx[kt]
+
         for tok in list(src):
             k = _key(tok)
             while src.get(tok, 0) > 0:
-                idx = by_key(dst)
                 hit = None
                 for i in range(1, len(k)):
                     a, b = k[:i], k[i:]
                     if a.isdigit() and b[:1].isdigit():
                         continue  # never split a number
-                    ta, tb = idx.get(a, [None])[0], idx.get(b, [None])[0]
+                    la, lb = idx.get(a), idx.get(b)
+                    ta = la[0] if la else None
+                    tb = lb[0] if lb else None
                     if ta and tb and (ta != tb or dst[ta] >= 2):
                         hit = [ta, tb]
                     elif ta and len(b) == 1 and b.isalpha():
@@ -188,24 +198,40 @@ def _reconcile(missing: Counter, extra: Counter) -> None:
                     break
                 _take(src, tok)
                 for t in hit:
-                    _take(dst, t)
+                    take_dst(t)
 
 
-def _cover(k: str, pool: Counter, depth: int = 6) -> list[str] | None:
+def _cover(
+    k: str,
+    pool: Counter,
+    depth: int = 6,
+    candidates: list[tuple[str, str]] | None = None,
+    dead: set | None = None,
+) -> list[str] | None:
     """Tokens from `pool` whose concatenation (ignoring punctuation) is exactly `k`."""
     if not k:
         return []
     if depth == 0:
         return None
-    for t in [t for t in pool if pool[t] > 0]:
-        tk = STRIP.sub("", t)
-        if not tk or not k.startswith(tk):
+    if candidates is None:
+        candidates = [(t, STRIP.sub("", t)) for t in pool if pool[t] > 0]
+        candidates = [(t, tk) for t, tk in candidates if tk and tk in k]
+    if not candidates:
+        return None
+    if dead is None:
+        dead = set()
+    state = (k, depth, tuple(pool[t] for t, _ in candidates))
+    if state in dead:
+        return None
+    for t, tk in candidates:
+        if pool[t] <= 0 or not k.startswith(tk):
             continue
         pool[t] -= 1
-        rest = _cover(k[len(tk):], pool, depth - 1)
+        rest = _cover(k[len(tk):], pool, depth - 1, candidates, dead)
         pool[t] += 1
         if rest is not None:
             return [t] + rest
+    dead.add(state)
     return None
 
 

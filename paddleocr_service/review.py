@@ -24,8 +24,9 @@ KEEP_DAYS = 30
 
 def _img_data_uri(img) -> str:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, "JPEG", quality=85, optimize=True)
-    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    rgb.save(buf, "JPEG", quality=85)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def _marked_text(text: str, extra: list[dict]) -> str:
