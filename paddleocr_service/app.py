@@ -15,14 +15,18 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 
-from . import documents, postprocess, tooltext, verify
+from . import documents, postprocess, regions, tooltext, verify
 from . import review as review_page
 from .engine import PROMPTS, Engine
 
-DEFAULT_MODEL = os.path.expanduser(
-    "~/.local/share/paddleocr-service/models/PaddleOCR-VL-1.8-8bit"
-)
+MODELS_DIR = os.path.expanduser("~/.local/share/paddleocr-service/models")
+DEFAULT_MODEL = os.path.join(MODELS_DIR, "PaddleOCR-VL-1.8-8bit")
+DEFAULT_LAYOUT_MODEL = os.path.join(MODELS_DIR, "PP-DocLayoutV3-mlx")
 REST_MAX_PAGES = 200
+# Stop starting new pages after this many seconds; the rest is returned as next_pages.
+# Keeps one MCP call well inside client timeouts (Oh My Pi: 900 s). 0 = no limit.
+TIME_BUDGET = float(os.environ.get("PADDLEOCR_TIME_BUDGET", "600"))
+USE_LAYOUT = os.environ.get("PADDLEOCR_LAYOUT", "1") not in ("0", "false", "off")
 SELF_URL = os.environ.get("PADDLEOCR_URL", "http://127.0.0.1:8090").rstrip("/")
 READ_TIMEOUT = 15  # s; a read blocked by macOS privacy protection never returns
 
@@ -30,6 +34,7 @@ engine = Engine(
     os.environ.get("PADDLEOCR_MODEL", DEFAULT_MODEL),
     idle_unload=float(os.environ.get("PADDLEOCR_IDLE_UNLOAD", "900")),
     job_timeout=float(os.environ.get("PADDLEOCR_JOB_TIMEOUT", "300")),
+    layout_path=os.environ.get("PADDLEOCR_LAYOUT_MODEL", DEFAULT_LAYOUT_MODEL),
 )
 
 
@@ -43,6 +48,8 @@ async def parse(
     max_pages: int | None = REST_MAX_PAGES,
     review: bool = False,
     base_url: str = "",
+    layout: bool = True,
+    time_budget: float = TIME_BUDGET,
 ) -> dict:
     if task not in PROMPTS:
         raise ValueError(f"unknown task {task!r}; expected one of {sorted(PROMPTS)}")
@@ -50,30 +57,46 @@ async def parse(
     total, loaded, remaining = await asyncio.to_thread(
         documents.load_pages, data, name, pages, max_pages, crop
     )
+    # Pages with tables/figures are read region by region (see regions.py).
+    route = task == "ocr" and not crop and layout and USE_LAYOUT and engine.has_layout
     results, for_review = [], []
-    for pg in loaded:
+    for i, pg in enumerate(loaded):
+        if time_budget and results and time.time() - t0 > time_budget:
+            remaining = [p.number for p in loaded[i:]] + list(remaining)
+            break
         img = pg.image
-        rec = await asyncio.wrap_future(engine.submit(img, task, max_tokens))
-        out = postprocess.render(task, rec.raw, *img.size)
+        blocks = None
+        if route:
+            tl = time.time()
+            blocks = await asyncio.wrap_future(engine.submit_layout(img))
+            tl = time.time() - tl
+        if blocks and regions.needs_routing(blocks):
+            fields = await regions.read_page(engine, img, blocks, max_tokens)
+            fields["seconds"] = round(fields["seconds"] + tl, 2)
+        else:
+            rec = await asyncio.wrap_future(engine.submit(img, task, max_tokens))
+            fields = {
+                **postprocess.render(task, rec.raw, *img.size),
+                "raw": rec.raw,
+                "prompt_tokens": rec.prompt_tokens,
+                "generated_tokens": rec.generated_tokens,
+                "truncated": rec.truncated,
+                "looped": rec.looped,
+                "retried": rec.retried,
+                "seconds": rec.seconds,
+            }
         entry = {
             "page": pg.number,
             "width": img.size[0],
             "height": img.size[1],
-            **out,
-            "raw": rec.raw,
-            "prompt_tokens": rec.prompt_tokens,
-            "generated_tokens": rec.generated_tokens,
-            "truncated": rec.truncated,
-            "looped": rec.looped,
-            "retried": rec.retried,
-            "seconds": rec.seconds,
-            "verification": verify.compare(out["markdown"], pg.words)
+            **fields,
+            "verification": verify.compare(fields["markdown"], pg.words)
             if pg.words is not None and task != "spotting" else None,
         }
         results.append(entry)
         if review:
             if task == "spotting":
-                lines = out["items"]
+                lines = fields["items"]
             elif pg.words is not None:
                 # the PDF's own text already gives line positions: skip the extra model pass
                 lines = documents.text_layer_lines(pg.words)
@@ -92,6 +115,7 @@ async def parse(
     if remaining:
         result["remaining_pages"] = documents.format_pages(remaining)
         result["next_pages"] = documents.format_pages(remaining[:len(loaded)])
+        result["stopped_by"] = "time_budget" if len(results) < len(loaded) else "max_pages"
     if review:
         html = review_page.build(name, task, for_review, result["seconds"])
         path = await asyncio.to_thread(review_page.save, name, html)
@@ -144,8 +168,15 @@ async def health(request: Request) -> JSONResponse:
         "status": "ok",
         "model": engine.model_path,
         "model_loaded": engine.loaded,
+        "layout_model": engine.layout_path if engine.has_layout else None,
         "tasks": sorted(PROMPTS),
     })
+
+
+def _flag(v, default: bool) -> bool:
+    if v is None or v == "":
+        return default
+    return str(v).lower() in ("1", "true", "yes", "on")
 
 
 @mcp.custom_route("/v1/parse", methods=["POST"])
@@ -164,7 +195,8 @@ async def rest_parse(request: Request) -> JSONResponse:
                 return JSONResponse({"error": "missing 'file' upload"}, status_code=400)
             data, name = await upload.read(), upload.filename or "upload"
             args = {k: form.get(k) for k in
-                    ("task", "pages", "crop", "max_tokens", "max_pages", "format", "review")}
+                    ("task", "pages", "crop", "max_tokens", "max_pages", "format", "review",
+                     "layout", "time_budget")}
         else:
             args = await request.json()
             if "path" not in args:
@@ -180,15 +212,18 @@ async def rest_parse(request: Request) -> JSONResponse:
             crop=crop or None,
             max_tokens=int(args.get("max_tokens") or 4096),
             max_pages=min(int(args.get("max_pages") or REST_MAX_PAGES), REST_MAX_PAGES),
-            review=str(args.get("review") or "").lower() in ("1", "true", "yes", "on"),
+            review=_flag(args.get("review"), False),
             base_url=str(request.base_url).rstrip("/"),
+            layout=_flag(args.get("layout"), True),
+            time_budget=float(args["time_budget"]) if args.get("time_budget") not in (None, "")
+            else TIME_BUDGET,
         )
         if (args.get("format") or "json") == "markdown":
             return JSONResponse({
                 "file": name, "markdown": tooltext.to_markdown(result),
                 "checks": tooltext.check_lines(result), "seconds": result["seconds"],
                 **{k: result[k] for k in ("review_url", "review_path", "remaining_pages",
-                                          "next_pages") if k in result},
+                                          "next_pages", "stopped_by") if k in result},
             })
         return JSONResponse(result)
     except (ValueError, OSError) as e:  # includes JSONDecodeError, DocumentError

@@ -38,12 +38,48 @@ page 1: 139/141 words, 32/34 numbers match the PDF text — not in OCR: 8.4, 236
 Scans and images have no such text; they say `no PDF text layer to check against (review visually)`.
 If the PDF's text was itself made by another OCR tool, a difference means one of the two is wrong.
 Lone letters are ignored, because separators like `|` are often read as `I`. Lone digits are not ignored.
+Math the model writes as LaTeX is compared by its letters and numbers (`10^{6}` matches a PDF's `106`, `\log_{10}` matches `log10`, `0.001` matches `.001` but `5` does not match `0.5`). Numbers inside math always count, so a changed digit is always reported; on 44 text pages of a real report every one of 2,277 single-digit changes was flagged.
 
-**Repetition loops.** On chart and large-table pages the model can get stuck repeating itself
-("47 47 47…", `|---|---|…`). Generation stops as soon as a loop appears, and the page is re-read once
-with a mild repetition penalty. That recovered 2–4× more text on the test document's table pages.
-If it loops again, the text before the loop is kept and the page is marked `looped`/INCOMPLETE.
-For such pages, crop to the table or chart and use `task=table`/`chart`, or read them visually.
+## Pages with tables and figures
+
+Whole-page OCR on a page with a large table or chart often gets stuck repeating itself
+("47 47 47…", `|---|---|…`) or skips the figure text. For `task=ocr` without `crop`, every page first
+goes through a layout model (PP-DocLayoutV3, ~0.1 s per page). Pages with a table, chart or image are
+read region by region:
+
+- tables with the table prompt, as Markdown tables; tall tables in bands cut at blank rows, joined back into one table
+- charts and images with the OCR prompt in smaller bands, marked `<!-- text read from a figure; may be incomplete -->`
+- the text around them as one crop
+
+A band that still loops is split in half once. Text-only pages stay a single whole-page call.
+Each routed page has `regions` in the JSON result. Turn routing off per request with `layout=false`
+(REST) or for the service with `PADDLEOCR_LAYOUT=0`.
+
+Measured on a 92-page scientific report with a text layer (PDF words found by the OCR; both columns
+scored with the same check):
+
+| page | whole page | region by region |
+|---|---|---|
+| 47 (dense table) | 359/365, 4.5 s (misread IDs) | 365/365, 5.6 s |
+| 61 (large table) | 391/610, 16.7 s | 609/610, 12.1 s |
+| 65 (heatmap) | 33/869, 16.6 s | 685/869, 13.9 s |
+| 67 (large table) | 347/816, 27.2 s | 812/816, 16.2 s |
+| 72 (large table) | 174/688, 16.1 s | 683/688, 13.9 s |
+| 76 (large table) | 144/799, 5.7 s (looped) | 791/799, 15.7 s |
+| 81 (large table) | 185/830, 5.7 s (looped) | 827/830, 18.6 s |
+| 49 (charts) | 311/570, 3.0 s | 530/570, 6.6 s |
+| 58 (figure with small labels) | 88/910, 2.0 s | 393/910, 7.5 s |
+| 5 (text only) | 565/565, 4.1 s | unchanged (no table/figure: one call) |
+
+Figure text is still incomplete, and small heatmap values are often read without their decimal point
+(`15` for `.15`); the check reports those. On the degraded scans in the error test (150 dpi scan, fax,
+phone photo, 72 dpi, rotated photocopy) results were the same as whole-page reading within one word;
+a table caption on the rotated photocopy was read twice.
+
+**Repetition loops.** Generation stops as soon as a loop appears. A whole page is re-read once with a
+mild repetition penalty; a region band is split in half instead. If it still loops, the text before the
+loop is kept and the page is marked `looped`/INCOMPLETE. Crop to the element and use `task=table`/`chart`,
+or read it visually.
 
 **Review page (`review=true`).** This builds a self-contained HTML page for each request and returns
 `review_url` (served at `/review/<file>`) and `review_path` (under `~/.local/share/paddleocr-service/results/reviews/`,
@@ -110,7 +146,12 @@ It handles at most 30 pages per call. Results longer than 30k characters are wri
 | LaunchAgent | `~/Library/LaunchAgents/com.cguldogan.paddleocr-service.plist`, generated from `launchd.plist.template` by `./install.sh` |
 | Log | `~/Library/Logs/paddleocr-service/service.log` |
 | Model | `~/.local/share/paddleocr-service/models/PaddleOCR-VL-1.8-8bit` (from `mlx-community/PaddleOCR-VL-1.8-8bit`) |
-| Env | `PADDLEOCR_MODEL`, `PADDLEOCR_IDLE_UNLOAD` (s), `PADDLEOCR_JOB_TIMEOUT` (s) |
+| Layout model | `~/.local/share/paddleocr-service/models/PP-DocLayoutV3-mlx`, converted from `PaddlePaddle/PP-DocLayoutV3_safetensors` by `install.sh` (`python -m mlx_vlm.models.pp_doclayout_v3.convert`). Without it, pages are read whole. |
+| Env | `PADDLEOCR_MODEL`, `PADDLEOCR_LAYOUT_MODEL`, `PADDLEOCR_LAYOUT` (0 = off), `PADDLEOCR_TIME_BUDGET` (s, default 600), `PADDLEOCR_IDLE_UNLOAD` (s), `PADDLEOCR_JOB_TIMEOUT` (s) |
+
+One request stops starting new pages after `PADDLEOCR_TIME_BUDGET` seconds (REST: `time_budget`, 0 = no limit)
+and returns the rest as `remaining_pages`/`next_pages` with `stopped_by: "time_budget"`, so an MCP call stays
+inside client timeouts.
 
 ```sh
 launchctl kickstart -k gui/$(id -u)/com.cguldogan.paddleocr-service   # restart

@@ -14,7 +14,7 @@ from collections import Counter
 
 # A token: word characters, with ., , : / % ' - allowed inside (8.4, 18,640,
 # NRF-HV-2026-114, EUR/t, 15.8%). Surrounding punctuation is dropped.
-TOKEN = re.compile(r"\w(?:[\w.,:/%'’\-]*[\w%])?")
+TOKEN = re.compile(r"(?:(?<![\w.])\.(?=\d))?\w(?:[\w.,:/%'’\-]*[\w%])?")  # .001 keeps its dot
 MAX_LISTED = 200
 
 
@@ -48,11 +48,11 @@ SKIPPED_BLOCK = 20   # this many unread words with few misreads = a skipped char
 APOS = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "′": "'"})
 # doi:10.1016 / Figure:3 split at the colon; 10:30 stays whole.
 COLON = re.compile(r"(?<=[^\W\d]):(?=\w)|(?<=\w):(?=[^\W\d])")
-LEAD_ZERO = re.compile(r"^0\.(?=\d)")   # 0.001 == .001 (the PDF often omits the zero)
+LEAD_ZERO = re.compile(r"^0(?=\.\d)")   # 0.001 == .001 (the PDF often omits the zero); 5 != .5
 
 # Math spans. The model writes inline math as \( \) and display math as \[ \]; $ also occurs.
 MATH = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]|\$\$(.*?)\$\$|\$(.*?)\$", re.S)
-MATH_ATOM = re.compile(r"[^\W\d_]+|\d+(?:[.,]\d+)*(?:\\?%)?")
+MATH_ATOM = re.compile(r"[^\W\d_]+|(?:(?<![\w.])\.)?\d+(?:[.,]\d+)*(?:\\?%)?")
 # Commands that print as a word (\log, \max) or as a Greek letter (\delta -> δ).
 MATH_WORD_OP = re.compile(r"\\(max|min|log|ln|exp|sum|prod|arg|sin|cos|tan|lim|det)(?![A-Za-z])")
 GREEK = re.compile(r"\\(alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu|nu|xi|"
@@ -61,6 +61,7 @@ GREEK = re.compile(r"\\(alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa
 # 10^{6}: the PDF prints the exponent glued on (106).
 POWER = re.compile(r"(\d+)\s*\^\s*\{?\s*(\d+)\s*\}?")
 STRIP = re.compile(r"[\W_]")
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 
 
 def _pre(text: str) -> str:
@@ -93,6 +94,7 @@ def _clean_ocr(text: str) -> tuple[str, list[int], list[tuple[str, int, int]], l
     Math spans: each letter run or number inside becomes an atom (token, start, end), and
     each power such as 10^{6} is listed as (base, exponent).
     """
+    text = HTML_COMMENT.sub(_blank, text)  # notes such as <!-- text read from a figure -->
     text = GREEK.sub(_word_cmd, MATH_WORD_OP.sub(_word_cmd, _pre(text)))
     out, idx, atoms, powers = [], [], [], []
     spans = [(m.start(), m.end()) for m in MATH.finditer(text)]
@@ -258,9 +260,9 @@ def compare(ocr_text: str, words: list[tuple[str, list[float]]]) -> dict:
     ocr = [(_canon(t), idx[s], idx[e - 1] + 1) for t, s, e in tokens(clean) if _counts(t)]
     # Numbers inside math are ordinary tokens (they always count); letters go to a pool that
     # may rebuild a PDF word, and unused ones are not reported (math has no reliable PDF text).
-    ocr += [(_canon(t), s, e) for t, s, e in atoms if t[0].isdigit()]
+    ocr += [(_canon(t), s, e) for t, s, e in atoms if _is_number(t)]
     ocr.sort(key=lambda x: x[1])
-    letters = Counter(t for t, _, _ in atoms if not t[0].isdigit())
+    letters = Counter(t for t, _, _ in atoms if not _is_number(t))
     want = Counter(t for t, _ in layer)
     got = Counter(t for t, _, _ in ocr)
     missing_c, extra_c = want - got, got - want

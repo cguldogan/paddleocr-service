@@ -141,6 +141,10 @@ def test_verify_math_and_number_normalization():
         v = verify.compare(text.replace(good, bad), words)
         assert v["status"] != "match", (bad, v)
         assert v["numbers_matched"] < v["numbers_total"], (bad, v)
+    # a dropped "0." is a difference, not a leading-zero variant
+    assert verify.compare("5", [("0.5", [0, 0, 1, 1])])["status"] != "match"
+    assert verify.compare("0.5", [(".5", [0, 0, 1, 1])])["status"] == "match"
+    assert verify.compare(".5", [("0.5", [0, 0, 1, 1])])["status"] == "match"
     # spans of extra tokens point into the original text, also inside math
     t2 = text.replace("10^{6}", "10^{7}")
     assert {t2[x["span"][0]:x["span"][1]] for x in verify.compare(t2, words)["extra"]} >= {"7"}
@@ -162,3 +166,58 @@ def test_text_layer_lines():
     lines = documents.text_layer_lines(words)
     assert [l["text"] for l in lines] == ["Hello world", "Next"]
     assert lines[0]["bbox"] == [10, 10, 100, 20]
+
+
+
+def test_regions_plan_groups_text_but_not_across_tables():
+    from paddleocr_service import regions
+    B = lambda label, box: {"label": label, "box": box}
+    blocks = [B("doc_title", [100, 50, 900, 100]), B("text", [100, 120, 900, 300]),
+              B("table", [100, 320, 900, 800]), B("text", [100, 820, 900, 900]),
+              B("formula", [120, 830, 300, 850]),          # inline, inside the text block
+              B("footer", [100, 950, 900, 980])]
+    plan = regions.plan(blocks)
+    assert [r.kind for r in plan] == ["text", "table", "text"]
+    assert plan[0].box == [100, 50, 900, 300] and plan[2].box == [100, 820, 900, 980]
+    # two columns: right column starts at the top, but merging would cover the figure
+    blocks = [B("text", [50, 100, 450, 900]), B("chart", [500, 500, 950, 900]),
+              B("text", [500, 100, 950, 480])]
+    assert [r.kind for r in regions.plan(blocks)] == ["text", "figure", "text"]
+    assert not regions.needs_routing([B("text", [0, 0, 1, 1]), B("header", [0, 0, 1, 1])])
+    assert regions.needs_routing([B("text", [0, 0, 1, 1]), B("image", [0, 0, 1, 1])])
+
+
+def test_regions_bands_cut_at_blank_rows():
+    from PIL import Image, ImageDraw
+    from paddleocr_service import regions
+    img = Image.new("RGB", (1000, 3000), "white")
+    d = ImageDraw.Draw(img)
+    for y in range(0, 3000, 50):          # a text line every 50 px, blank rows between
+        d.rectangle([20, y + 10, 980, y + 30], fill="black")
+    bands = regions.bands(img, 1_000_000)
+    assert bands[0][0] == 0 and bands[-1][1] == 3000
+    assert all(b - a <= 1000 + regions.MIN_BAND for a, b in bands)
+    ink = __import__("numpy").asarray(img.convert("L")) < 200
+    assert all(not ink[a].any() for a, _ in bands[1:])  # every cut lies in a blank row
+    assert regions.bands(img.crop((0, 0, 1000, 800)), 1_000_000) == [(0, 800)]
+    # no sliver at the bottom: a short remainder joins the band above
+    assert all(b - a >= regions.MIN_BAND for a, b in regions.bands(img.crop((0, 0, 1000, 1030)), 1_000_000))
+
+
+def test_regions_table_bands_join_into_one_table():
+    from types import SimpleNamespace as NS
+    from paddleocr_service import regions
+    rec = lambda raw: NS(raw=raw)
+    p1 = regions.Piece("table", rec("<fcel>Gene<fcel>Value<nl><fcel>A<fcel>1<nl>"), (100, 100))
+    p2 = regions.Piece("table", rec("<fcel>B<fcel>2<nl><fcel>C<fcel>3<nl>"), (100, 100))
+    md = regions._region_markdown("table", [p1, p2])
+    seps = lambda m: sum(l.startswith("|---") for l in m.splitlines())
+    assert seps(md) == 1 and md.splitlines()[-1] == "| C | 3 |"
+    # different column counts: kept as separate tables
+    p3 = regions.Piece("table", rec("<fcel>x<fcel>y<fcel>z<nl>"), (100, 100))
+    assert seps(regions._region_markdown("table", [p1, p3])) == 2
+    fig = regions._region_markdown("figure", [regions.Piece("ocr", rec("Axis 1"), (10, 10))])
+    assert fig.startswith(regions.FIGURE_NOTE)
+    # the figure note is not counted as OCR text by the check
+    v = verify.compare(fig, [("Axis", [0, 0, 1, 1]), ("1", [0, 0, 1, 1])])
+    assert v["status"] == "match", v

@@ -18,6 +18,7 @@ import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
+from pathlib import Path
 
 from PIL import Image
 
@@ -44,6 +45,7 @@ LOOP_MIN_REPEATS = 6
 LOOP_MAX_PERIOD = 160
 LOOP_CHECK_EVERY = 32  # tokens
 RETRY_REPETITION_PENALTY = 1.05
+LAYOUT_CONF = 0.5
 
 
 def find_loop(text: str) -> int | None:
@@ -76,8 +78,11 @@ class Recognition:
 
 
 class Engine:
-    def __init__(self, model_path: str, idle_unload: float = 900.0, job_timeout: float = 300.0):
+    def __init__(self, model_path: str, idle_unload: float = 900.0, job_timeout: float = 300.0,
+                 layout_path: str | None = None):
         self.model_path = model_path
+        self.layout_path = layout_path
+        self._layout_model = None
         self.idle_unload = idle_unload
         self.job_timeout = job_timeout
         self._busy_since: float | None = None
@@ -96,11 +101,23 @@ class Engine:
     def loaded(self) -> bool:
         return self._model is not None
 
-    def submit(self, image: Image.Image, task: str, max_tokens: int) -> Future:
+    @property
+    def has_layout(self) -> bool:
+        return bool(self.layout_path) and os.path.isfile(
+            os.path.join(self.layout_path, "model.safetensors"))
+
+    def submit(self, image: Image.Image, task: str, max_tokens: int, retry: bool = True) -> Future:
+        """retry: on a repetition loop, read again once with a repetition penalty."""
         if task not in PROMPTS:
             raise ValueError(f"unknown task {task!r}; expected one of {sorted(PROMPTS)}")
         fut: Future = Future()
-        self._jobs.put((fut, image, task, max_tokens))
+        self._jobs.put((fut, self._recognize, (image, task, max_tokens, retry)))
+        return fut
+
+    def submit_layout(self, image: Image.Image) -> Future:
+        """Layout blocks [{label, box [x0,y0,x1,y1] px, score}] in reading order."""
+        fut: Future = Future()
+        self._jobs.put((fut, self._layout, (image,)))
         return fut
 
     def recognize(self, image: Image.Image, task: str = "ocr", max_tokens: int = 4096) -> Recognition:
@@ -113,15 +130,16 @@ class Engine:
             try:
                 job = self._jobs.get(timeout=30)
             except queue.Empty:
-                if self.loaded and time.monotonic() - self._last_used > self.idle_unload:
+                if ((self.loaded or self._layout_model is not None)
+                        and time.monotonic() - self._last_used > self.idle_unload):
                     self._unload()
                 continue
-            fut, image, task, max_tokens = job
+            fut, fn, args = job
             if not fut.set_running_or_notify_cancel():
                 continue
             self._busy_since = time.monotonic()
             try:
-                fut.set_result(self._recognize(image, task, max_tokens))
+                fut.set_result(fn(*args))
             except BaseException as e:  # report to the caller, keep the worker alive
                 log.exception("recognition failed")
                 fut.set_exception(e)
@@ -152,12 +170,35 @@ class Engine:
     def _unload(self):
         import mlx.core as mx
 
-        self._model = self._processor = None
+        self._model = self._processor = self._layout_model = None
         gc.collect()
         mx.clear_cache()
         log.info("model unloaded after %.0fs idle", self.idle_unload)
 
-    def _recognize(self, image: Image.Image, task: str, max_tokens: int) -> Recognition:
+    def _layout(self, image: Image.Image) -> list[dict]:
+        if self._layout_model is None:
+            from mlx_vlm.utils import load_model
+
+            t = time.time()
+            self._layout_model = load_model(Path(self.layout_path))
+            self._layout_model.eval()
+            log.info("layout model loaded from %s in %.1fs", self.layout_path, time.time() - t)
+        w, h = image.size
+        t = time.time()
+        blocks = []
+        for b in self._layout_model.detect(image.convert("RGB"), conf=LAYOUT_CONF):
+            y0, x0, y1, x1 = b["bbox"]  # 0-1000
+            box = [max(0, int(x0 / 1000 * w)), max(0, int(y0 / 1000 * h)),
+                   min(w, int(x1 / 1000 * w) + 1), min(h, int(y1 / 1000 * h) + 1)]
+            if box[2] > box[0] and box[3] > box[1]:
+                blocks.append({"label": b["label"], "box": box, "score": b["score"],
+                               "order": b["reading_order"]})
+        blocks.sort(key=lambda b: b["order"])
+        log.info("layout %dx%d: %d blocks in %.2fs", w, h, len(blocks), time.time() - t)
+        return blocks
+
+    def _recognize(self, image: Image.Image, task: str, max_tokens: int,
+                   retry: bool = True) -> Recognition:
         from mlx_vlm.prompt_utils import apply_chat_template
 
         if not self.loaded:
@@ -178,7 +219,7 @@ class Engine:
             )
             text, gen, ptok, loop_at = self._generate(prompt, image, max_tokens, None)
             retried = False
-            if loop_at is not None:
+            if loop_at is not None and retry:
                 log.info("%s: repetition loop after %d tokens; retrying with penalty", task, gen)
                 retried = True
                 text2, gen2, ptok, loop2 = self._generate(

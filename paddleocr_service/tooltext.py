@@ -16,21 +16,23 @@ MCP_INLINE_CHARS = 30_000
 INSTRUCTIONS = (
     "Local document parser (PaddleOCR-VL-1.8 on Apple MLX). Use parse_document on an "
     "absolute path to a PDF or image. task='ocr' (default) returns the page text in "
-    "reading order and works on whole pages. For a structured table, chart, formula "
-    "or seal, pass crop=[x0,y0,x1,y1] (fractions of the page) around that element "
-    "with the matching task. task='spotting' returns text lines with pixel boxes."
+    "reading order; pages with tables or figures are found by layout detection and read "
+    "region by region (tables come back as Markdown tables). To re-read one element on "
+    "its own, pass crop=[x0,y0,x1,y1] (fractions of the page) with task table, chart, "
+    "formula or seal. task='spotting' returns text lines with pixel boxes."
 )
 
 TOOL_DOC = """Parse a PDF or image file with PaddleOCR-VL and return Markdown.
 
     Args:
         path: Absolute path to a PDF, PNG, JPEG, WebP, BMP, GIF or (multi-page) TIFF.
-        task: ocr (page text, default) | table (Markdown table; crop to the table first
-            for whole pages) | chart (chart to data table) | formula (LaTeX) |
-            seal (stamp text) | spotting (each text line with its pixel box, JSON).
-        pages: 1-based page selection such as "1-3,7". Default: all pages. At most 30
-            pages are parsed per call; for longer selections the first 30 are parsed and
-            the result names the pages to request next.
+        task: ocr (page text, default; tables and figures on the page are detected and
+            read region by region) | table (Markdown table of a cropped table) |
+            chart (chart to data table) | formula (LaTeX) | seal (stamp text) |
+            spotting (each text line with its pixel box, JSON).
+        pages: 1-based page selection such as "1-3,7". Default: all pages. One call
+            parses at most 30 pages and stops starting new pages after about 10 minutes;
+            the result then names the pages to request next.
         crop: Optional [x0, y0, x1, y1] as fractions of the page (0-1), applied to
             every selected page, e.g. [0, 0.3, 1, 0.6] for the middle band.
         output_path: Optional absolute .md/.json/.txt path to also write the result to.
@@ -54,8 +56,8 @@ def to_markdown(result: dict) -> str:
         warn = []
         if p.get("looped"):
             warn.append("model got stuck repeating itself (usually a chart or large table); "
-                        "the text after this point is MISSING. Crop to the element and use "
-                        "task=table/chart, or read this page visually")
+                        "some text is MISSING. Crop to the element and use task=table/chart, "
+                        "or read this page visually")
         elif p["truncated"]:
             warn.append("output truncated at max_tokens")
         if p["stray_loc_tokens"]:
@@ -94,11 +96,13 @@ def format_tool_result(result: dict, output_path: str | None) -> str:
     looped = [str(p["page"]) for p in result["pages"] if p.get("looped")]
     if looped:
         summary += (f"\nINCOMPLETE pages {', '.join(looped)}: the model got stuck repeating "
-                    "(charts/large tables); their text is cut where the loop began.")
+                    "(charts/large tables); part of their text is missing.")
     if result.get("remaining_pages"):
         done = len(result["pages"])
+        why = ("time limit per call" if result.get("stopped_by") == "time_budget"
+               else "page limit per call")
         summary += (
-            f"\nNOT FINISHED: only the first {done} selected pages were parsed (limit per call). "
+            f"\nNOT FINISHED: only the first {done} selected pages were parsed ({why}). "
             f"Still to do: pages {result['remaining_pages']}. "
             f"Call parse_document again with pages=\"{result['next_pages']}\" (same other "
             "arguments) and repeat until nothing remains."
