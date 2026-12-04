@@ -58,6 +58,14 @@ They work for unprotected locations such as `~/src` or external volumes.
 For protected folders they give up after 15 s with an explanatory error.
 Multipart upload works from anywhere.
 
+Oh My Pi uses the same proxy, configured in `~/.omp/agent/mcp.json`:
+
+```json
+{"mcpServers": {"paddleocr": {"type": "stdio", "command": "/usr/bin/arch",
+  "args": ["-arm64", "<project>/.venv/bin/python", "-m", "paddleocr_service.mcp_stdio"],
+  "timeout": 900000}}}
+```
+
 `parse_document(path, task="ocr", pages=None, crop=None, output_path=None, max_tokens=4096)`.
 It handles at most 30 pages per call. Results longer than 30k characters are written to
 `~/.local/share/paddleocr-service/results/` and the tool returns the path plus a preview.
