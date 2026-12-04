@@ -60,6 +60,7 @@ def _page_html(p: dict) -> str:
     v = p.get("verification")
     cls, label = _status(v)
     shapes = []
+    from_pdf = p.get("lines_from_pdf")
     for i, it in enumerate(p.get("lines") or []):
         if "quad" not in it:
             continue
@@ -69,9 +70,11 @@ def _page_html(p: dict) -> str:
         t = html.escape(it["text"])
         shapes.append(
             f'<g class="ln" data-t="{t}"><polygon points="{pts}"><title>{t}</title></polygon>'
-            f'<g class="ovl"><rect x="{x0:.1f}" y="{y0:.1f}" width="{x1 - x0:.1f}" height="{bh:.1f}"/>'
-            f'<text x="{x0:.1f}" y="{y0 + bh * 0.8:.1f}" font-size="{bh * 0.8:.1f}" '
-            f'textLength="{x1 - x0:.1f}" lengthAdjust="spacingAndGlyphs">{t}</text></g></g>'
+            + ("" if from_pdf else
+               f'<g class="ovl"><rect x="{x0:.1f}" y="{y0:.1f}" width="{x1 - x0:.1f}" height="{bh:.1f}"/>'
+               f'<text x="{x0:.1f}" y="{y0 + bh * 0.8:.1f}" font-size="{bh * 0.8:.1f}" '
+               f'textLength="{x1 - x0:.1f}" lengthAdjust="spacingAndGlyphs">{t}</text></g>')
+            + '</g>'
         )
     for m in (v or {}).get("missing", []):
         x0, y0, x1, y1 = m["box"]
@@ -87,6 +90,8 @@ def _page_html(p: dict) -> str:
         diff = (f'<div class="diff"><div><b>In the PDF text, not in the OCR:</b> {miss}</div>'
                 f'<div><b>Only in the OCR:</b> {extra}</div></div>')
     warn = []
+    if p.get("looped"):
+        warn.append("model got stuck repeating: text after the loop is missing")
     if p.get("truncated"):
         warn.append("output was cut off at max_tokens")
     if p.get("stray_loc_tokens"):
@@ -100,7 +105,7 @@ def _page_html(p: dict) -> str:
     <figure><div class="stage">
       <img src="{_img_data_uri(p['image'])}" width="{w}" height="{h}" alt="page {p['page']}">
       <svg viewBox="0 0 {w} {h}" preserveAspectRatio="none">{''.join(shapes)}</svg>
-    </div><figcaption class="sel">Click a line box to see what was read there.</figcaption></figure>
+    </div><figcaption class="sel">{'Line boxes come from the PDF text; red marks show where the OCR differs.' if p.get('lines_from_pdf') else 'Click a line box to see what was read there.'}</figcaption></figure>
     <div class="text"><pre>{text}</pre>{diff}</div>
   </div>
 </section>"""
@@ -138,7 +143,7 @@ const b=document.body;
 for(const [id,c] of [['tb','boxes'],['tt','showtext'],['td','diffs']]){
   const el=document.getElementById(id); if(!el) continue;
   const f=()=>b.classList.toggle(c,el.checked); el.addEventListener('change',f); f();}
-document.addEventListener('keydown',e=>{if(e.key==='t'||e.key==='T'){const el=document.getElementById('tt');el.checked=!el.checked;el.dispatchEvent(new Event('change'));}});
+document.addEventListener('keydown',e=>{const el=document.getElementById('tt');if(el&&(e.key==='t'||e.key==='T')){el.checked=!el.checked;el.dispatchEvent(new Event('change'));}});
 document.querySelectorAll('.ln').forEach(g=>g.addEventListener('click',()=>{
   const fig=g.closest('figure');fig.querySelectorAll('.ln.on').forEach(x=>x.classList.remove('on'));
   g.classList.add('on');fig.querySelector('.sel').textContent='Read here: '+g.dataset.t;}));
@@ -148,9 +153,11 @@ document.querySelectorAll('.ln').forEach(g=>g.addEventListener('click',()=>{
 def build(name: str, task: str, pages: list[dict], seconds: float) -> str:
     any_layer = any(p.get("verification") for p in pages)
     any_lines = any(p.get("lines") for p in pages)
+    ocr_lines = any(p.get("lines") and not p.get("lines_from_pdf") for p in pages)
     toggles = []
     if any_lines:
         toggles.append('<label><input type="checkbox" id="tb" checked> Line boxes</label>')
+    if ocr_lines:
         toggles.append('<label><input type="checkbox" id="tt"> Text on page <kbd>T</kbd></label>')
     if any_layer:
         toggles.append('<label><input type="checkbox" id="td" checked> Differences</label>')

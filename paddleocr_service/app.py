@@ -64,6 +64,8 @@ async def parse(
             "prompt_tokens": rec.prompt_tokens,
             "generated_tokens": rec.generated_tokens,
             "truncated": rec.truncated,
+            "looped": rec.looped,
+            "retried": rec.retried,
             "seconds": rec.seconds,
             "verification": verify.compare(out["markdown"], pg.words)
             if pg.words is not None and task != "spotting" else None,
@@ -72,10 +74,14 @@ async def parse(
         if review:
             if task == "spotting":
                 lines = out["items"]
+            elif pg.words is not None:
+                # the PDF's own text already gives line positions: skip the extra model pass
+                lines = documents.text_layer_lines(pg.words)
             else:
                 spot = await asyncio.wrap_future(engine.submit(img, "spotting", max(max_tokens, 4096)))
                 lines = postprocess.spotting_items(spot.raw, *img.size)
-            for_review.append({**entry, "image": img, "lines": lines})
+            for_review.append({**entry, "image": img, "lines": lines,
+                               "lines_from_pdf": task != "spotting" and pg.words is not None})
     result = {
         "file": name,
         "task": task,

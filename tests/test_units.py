@@ -122,3 +122,21 @@ def test_verify_ignores_split_differences_and_latex():
 def test_verify_keeps_plain_underscores():
     v = verify.compare("cell line CVCL_0399", [(w, [0, 0, 1, 1]) for w in ("cell", "line", "CVCL_0399")])
     assert v["status"] == "match", v
+
+
+def test_find_loop():
+    from paddleocr_service.engine import find_loop
+    ok = "Normal text. " * 3 + "| a | b |\n|---|---|\n| 1 | 2 |\n"
+    assert find_loop(ok) is None
+    txt = "Header line\n" + "47 " * 400
+    at = find_loop(txt)
+    assert at is not None and txt[:at].startswith("Header line") and len(txt[:at]) < 20
+    assert find_loop("intro " + "|---" * 300) is not None
+    assert find_loop("x" + "Unseen pert./cell\n" * 40) is not None
+
+
+def test_text_layer_lines():
+    words = [("Hello", [10, 10, 50, 20]), ("world", [55, 10, 100, 20]), ("Next", [10, 30, 40, 40])]
+    lines = documents.text_layer_lines(words)
+    assert [l["text"] for l in lines] == ["Hello world", "Next"]
+    assert lines[0]["bbox"] == [10, 10, 100, 20]

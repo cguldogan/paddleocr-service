@@ -39,9 +39,17 @@ Scans and images have no such text; they say `no PDF text layer to check against
 If the PDF's text was itself made by another OCR tool, a difference means one of the two is wrong.
 Lone letters are ignored, because separators like `|` are often read as `I`. Lone digits are not ignored.
 
+**Repetition loops.** On chart and large-table pages the model can get stuck repeating itself
+("47 47 47…", `|---|---|…`). Generation stops as soon as a loop appears, and the page is re-read once
+with a mild repetition penalty. That recovered 2–4× more text on the test document's table pages.
+If it loops again, the text before the loop is kept and the page is marked `looped`/INCOMPLETE.
+For such pages, crop to the table or chart and use `task=table`/`chart`, or read them visually.
+
 **Review page (`review=true`).** This builds a self-contained HTML page for each request and returns
 `review_url` (served at `/review/<file>`) and `review_path` (under `~/.local/share/paddleocr-service/results/reviews/`,
-kept 30 days). It adds a second model pass (`spotting`) per page to get line boxes.
+kept 30 days).
+For PDFs with their own text, line boxes come from that text, at no extra cost, and the red marks show the OCR differences.
+For scans and images, a second model pass (`spotting`) finds the line boxes and enables **Text on page**.
 
 - The scan, with a box around every recognized line. Click a box to see what was read there.
 - **Text on page** (key `T`) draws the recognized text over the scan at the same place. Flip it on and off to spot misreads.

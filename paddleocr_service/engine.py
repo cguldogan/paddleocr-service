@@ -38,6 +38,32 @@ PROMPTS = {
 SPOTTING_MAX_PIXELS = 2048 * 28 * 28
 
 
+# Degenerate repetition ("47 47 47 ...", "|---|---|..." forever) on chart and table pages.
+LOOP_MIN_CHARS = 300   # the repeated tail must cover at least this much text
+LOOP_MIN_REPEATS = 6
+LOOP_MAX_PERIOD = 160
+LOOP_CHECK_EVERY = 32  # tokens
+RETRY_REPETITION_PENALTY = 1.05
+
+
+def find_loop(text: str) -> int | None:
+    """If `text` ends in a repetition loop, return the offset where the loop starts."""
+    tail_len = min(len(text), LOOP_MAX_PERIOD * LOOP_MIN_REPEATS + LOOP_MIN_CHARS)
+    tail = text[-tail_len:]
+    for p in range(1, LOOP_MAX_PERIOD + 1):
+        unit = tail[-p:]
+        k = 1
+        while (k + 1) * p <= len(tail) and tail[-(k + 1) * p:-k * p] == unit:
+            k += 1
+        if k >= LOOP_MIN_REPEATS and k * p >= LOOP_MIN_CHARS:
+            # walk back over the whole repeated run, keep one copy of the unit
+            start = len(text) - k * p
+            while start - p >= 0 and text[start - p:start] == unit:
+                start -= p
+            return start + p
+    return None
+
+
 @dataclass
 class Recognition:
     raw: str
@@ -45,6 +71,8 @@ class Recognition:
     generated_tokens: int
     truncated: bool
     seconds: float
+    looped: bool = False   # the model got stuck repeating; text after the loop is missing
+    retried: bool = False  # a loop was hit and the page was re-read with a repetition penalty
 
 
 class Engine:
@@ -130,7 +158,6 @@ class Engine:
         log.info("model unloaded after %.0fs idle", self.idle_unload)
 
     def _recognize(self, image: Image.Image, task: str, max_tokens: int) -> Recognition:
-        from mlx_vlm import stream_generate
         from mlx_vlm.prompt_utils import apply_chat_template
 
         if not self.loaded:
@@ -144,27 +171,66 @@ class Engine:
             ip.max_pixels = SPOTTING_MAX_PIXELS
         else:
             ip.max_pixels = self._default_max_pixels
+        t = time.time()
         try:
             prompt = apply_chat_template(
                 self._processor, self._model.config, PROMPTS[task], num_images=1
             )
-            t = time.time()
-            text, last = [], None
-            for r in stream_generate(
-                self._model, self._processor, prompt, image=[image],
-                max_tokens=max_tokens, temperature=0.0,
-            ):
-                text.append(r.text)
-                last = r
+            text, gen, ptok, loop_at = self._generate(prompt, image, max_tokens, None)
+            retried = False
+            if loop_at is not None:
+                log.info("%s: repetition loop after %d tokens; retrying with penalty", task, gen)
+                retried = True
+                text2, gen2, ptok, loop2 = self._generate(
+                    prompt, image, max_tokens, RETRY_REPETITION_PENALTY)
+                if loop2 is None or loop2 > loop_at:  # keep whichever got further cleanly
+                    text, gen, loop_at = text2, gen + gen2, loop2
+                else:
+                    gen += gen2
         finally:
             ip.max_pixels = self._default_max_pixels
-        gen = getattr(last, "generation_tokens", 0) or 0
+        looped = loop_at is not None
+        if looped:
+            text = text[:loop_at]
+        truncated = not looped and gen >= max_tokens
         log.info("%s %dx%d: %d tokens in %.1fs%s", task, *image.size, gen, time.time() - t,
-                 " (truncated)" if gen >= max_tokens else "")
+                 " (looped)" if looped else " (retried ok)" if retried else
+                 " (truncated)" if truncated else "")
         return Recognition(
-            raw="".join(text).strip(),
-            prompt_tokens=getattr(last, "prompt_tokens", 0) or 0,
+            raw=text.strip(),
+            prompt_tokens=ptok,
             generated_tokens=gen,
-            truncated=gen >= max_tokens,
+            truncated=truncated,
             seconds=round(time.time() - t, 2),
+            looped=looped,
+            retried=retried,
         )
+
+    def _generate(self, prompt, image, max_tokens, repetition_penalty):
+        """Stream tokens, stopping early on a repetition loop.
+
+        Returns (text, generated_tokens, prompt_tokens, loop_start or None).
+        """
+        from mlx_vlm import stream_generate
+
+        kw = {}
+        if repetition_penalty:
+            kw = {"repetition_penalty": repetition_penalty, "repetition_context_size": 64}
+        parts, n, last, loop_at = [], 0, None, None
+        for r in stream_generate(
+            self._model, self._processor, prompt, image=[image],
+            max_tokens=max_tokens, temperature=0.0, **kw,
+        ):
+            parts.append(r.text)
+            last = r
+            n += 1
+            if n % LOOP_CHECK_EVERY == 0:
+                loop_at = find_loop("".join(parts))
+                if loop_at is not None:
+                    break
+        text = "".join(parts)
+        if loop_at is None:
+            loop_at = find_loop(text)
+        gen = getattr(last, "generation_tokens", 0) or n
+        ptok = getattr(last, "prompt_tokens", 0) or 0
+        return text, gen, ptok, loop_at

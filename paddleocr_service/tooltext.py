@@ -52,7 +52,11 @@ def to_markdown(result: dict) -> str:
             parts.append(f"<!-- page {p['page']} -->")
         parts.append(p["markdown"])
         warn = []
-        if p["truncated"]:
+        if p.get("looped"):
+            warn.append("model got stuck repeating itself (usually a chart or large table); "
+                        "the text after this point is MISSING. Crop to the element and use "
+                        "task=table/chart, or read this page visually")
+        elif p["truncated"]:
             warn.append("output truncated at max_tokens")
         if p["stray_loc_tokens"]:
             warn.append("model emitted box tokens; they were removed")
@@ -87,6 +91,10 @@ def format_tool_result(result: dict, output_path: str | None) -> str:
     )
     if any(p["truncated"] for p in result["pages"]):
         summary += " (some pages truncated; raise max_tokens)"
+    looped = [str(p["page"]) for p in result["pages"] if p.get("looped")]
+    if looped:
+        summary += (f"\nINCOMPLETE pages {', '.join(looped)}: the model got stuck repeating "
+                    "(charts/large tables); their text is cut where the loop began.")
     if result.get("remaining_pages"):
         done = len(result["pages"])
         summary += (

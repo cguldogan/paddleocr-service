@@ -110,6 +110,31 @@ def _text_layer_words(page, scale: float) -> list[tuple[str, list[float]]] | Non
     return words
 
 
+def text_layer_lines(words: list[tuple[str, list[float]]]) -> list[dict]:
+    """Group text-layer words (in PDF order) into lines shaped like spotting items."""
+    lines: list[dict] = []
+    cur: list = []
+
+    def flush():
+        if cur:
+            x0 = min(b[0] for _, b in cur); y0 = min(b[1] for _, b in cur)
+            x1 = max(b[2] for _, b in cur); y1 = max(b[3] for _, b in cur)
+            lines.append({"text": " ".join(w for w, _ in cur),
+                          "quad": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                          "bbox": [x0, y0, x1, y1]})
+    for w, b in words:
+        if cur:
+            _, pb = cur[-1]
+            h = max(pb[3] - pb[1], b[3] - b[1], 1)
+            same_row = abs((b[1] + b[3]) / 2 - (pb[1] + pb[3]) / 2) < 0.5 * h
+            if not same_row or b[0] < pb[0] or b[0] - pb[2] > 3 * h:
+                flush()
+                cur = []
+        cur.append((w, b))
+    flush()
+    return lines
+
+
 def load_pages(
     data: bytes,
     name: str = "",
