@@ -1,0 +1,89 @@
+"""Shared by the HTTP MCP endpoint (app.py) and the stdio MCP proxy (mcp_stdio.py).
+
+Kept free of model/engine imports so the proxy starts instantly.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+RESULTS_DIR = Path("~/.local/share/paddleocr-service/results").expanduser()
+MCP_MAX_PAGES = 30
+MCP_INLINE_CHARS = 30_000
+
+INSTRUCTIONS = (
+    "Local document parser (PaddleOCR-VL-1.8 on Apple MLX). Use parse_document on an "
+    "absolute path to a PDF or image. task='ocr' (default) returns the page text in "
+    "reading order and works on whole pages. For a structured table, chart, formula "
+    "or seal, pass crop=[x0,y0,x1,y1] (fractions of the page) around that element "
+    "with the matching task. task='spotting' returns text lines with pixel boxes."
+)
+
+TOOL_DOC = """Parse a PDF or image file with PaddleOCR-VL and return Markdown.
+
+    Args:
+        path: Absolute path to a PDF, PNG, JPEG, WebP, BMP, GIF or (multi-page) TIFF.
+        task: ocr (page text, default) | table (Markdown table; crop to the table first
+            for whole pages) | chart (chart to data table) | formula (LaTeX) |
+            seal (stamp text) | spotting (each text line with its pixel box, JSON).
+        pages: 1-based page selection such as "1-3,7". Default: all pages
+            (at most 30 per call; split longer documents into ranges).
+        crop: Optional [x0, y0, x1, y1] as fractions of the page (0-1), applied to
+            every selected page, e.g. [0, 0.3, 1, 0.6] for the middle band.
+        output_path: Optional absolute .md/.json/.txt path to also write the result to.
+            Long results are always written to a file and summarised.
+        max_tokens: Generation budget per page (default 4096).
+    """
+
+
+def to_markdown(result: dict) -> str:
+    parts = []
+    multi = result["total_pages"] > 1 or len(result["pages"]) > 1
+    for p in result["pages"]:
+        if multi:
+            parts.append(f"<!-- page {p['page']} -->")
+        parts.append(p["markdown"])
+        warn = []
+        if p["truncated"]:
+            warn.append("output truncated at max_tokens")
+        if p["stray_loc_tokens"]:
+            warn.append("model emitted box tokens; they were removed")
+        if warn:
+            parts.append(f"<!-- page {p['page']}: {'; '.join(warn)} -->")
+    return "\n\n".join(parts).strip() + "\n"
+
+
+def format_tool_result(result: dict, output_path: str | None) -> str:
+    """Tool text for a /v1/parse-shaped result. Raises ValueError for a bad output_path."""
+    name, task = result["file"], result["task"]
+    if task == "spotting":
+        body = json.dumps(
+            [{"page": p["page"], "width": p["width"], "height": p["height"],
+              "items": p["items"]} for p in result["pages"]],
+            ensure_ascii=False, indent=1,
+        )
+    else:
+        body = to_markdown(result)
+    summary = (
+        f"{name}: task={task}, pages {','.join(str(p['page']) for p in result['pages'])} "
+        f"of {result['total_pages']}, {result['seconds']}s"
+    )
+    if any(p["truncated"] for p in result["pages"]):
+        summary += " (some pages truncated; raise max_tokens)"
+    if output_path is None and len(body) > MCP_INLINE_CHARS:
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        ext = ".json" if task == "spotting" else ".md"
+        output_path = str(RESULTS_DIR / f"{Path(name).stem}-{task}-{stamp}{ext}")
+    if output_path:
+        out = Path(output_path).expanduser()
+        if not out.is_absolute() or out.suffix.lower() not in (".md", ".json", ".txt"):
+            raise ValueError("output_path must be an absolute .md, .json or .txt path")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(body, encoding="utf-8")
+        summary += f"\nFull result written to {out} ({len(body)} chars)."
+        if len(body) > MCP_INLINE_CHARS:
+            return summary + "\n\nFirst part:\n\n" + body[:4000]
+    return summary + "\n\n" + body

@@ -66,7 +66,10 @@ def load_pages(
 
     `crop` = [x0, y0, x1, y1] as fractions (0-1) of the page, applied to every page.
     """
-    total = page_count(data, name)
+    try:
+        total = page_count(data, name)
+    except Exception as e:  # pdfium / PIL decode errors
+        raise DocumentError(f"cannot open {name or 'document'} as PDF or image: {e}") from e
     selected = parse_pages(pages, total)
     if max_pages is not None and len(selected) > max_pages:
         raise ValueError(
@@ -104,6 +107,10 @@ def _crop(img: Image.Image, box: list[float]) -> Image.Image:
     return img.crop((round(x0 * w), round(y0 * h), round(x1 * w), round(y1 * h)))
 
 
+class DocumentError(ValueError):
+    """A file that cannot be read or decoded; the message is meant for the caller."""
+
+
 def read_path(path: str) -> tuple[bytes, str]:
     p = Path(path).expanduser()
     if not p.is_absolute():
@@ -112,4 +119,12 @@ def read_path(path: str) -> tuple[bytes, str]:
         raise FileNotFoundError(f"no such file: {p}")
     if p.suffix.lower() not in IMAGE_SUFFIXES | {".pdf"}:
         raise ValueError(f"unsupported file type {p.suffix!r}; use PDF or an image")
-    return p.read_bytes(), p.name
+    try:
+        return p.read_bytes(), p.name
+    except PermissionError as e:
+        raise DocumentError(
+            f"permission denied reading {p}. macOS privacy protection blocks the service from "
+            "this folder: grant Full Disk Access (or Files & Folders) to the service's python "
+            "in System Settings > Privacy & Security, move the file elsewhere, or upload it "
+            "to /v1/parse as multipart instead."
+        ) from e

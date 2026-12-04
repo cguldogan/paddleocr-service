@@ -9,24 +9,20 @@ import asyncio
 import json
 import os
 import time
-from datetime import datetime
-from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import documents, postprocess
+from . import documents, postprocess, tooltext
 from .engine import PROMPTS, Engine
 
 DEFAULT_MODEL = os.path.expanduser(
     "~/.local/share/paddleocr-service/models/PaddleOCR-VL-1.8-8bit"
 )
-RESULTS_DIR = Path(os.path.expanduser("~/.local/share/paddleocr-service/results"))
 REST_MAX_PAGES = 200
-MCP_MAX_PAGES = 30
-MCP_INLINE_CHARS = 30_000
+READ_TIMEOUT = 15  # s; a read blocked by macOS privacy protection never returns
 
 engine = Engine(
     os.environ.get("PADDLEOCR_MODEL", DEFAULT_MODEL),
@@ -74,38 +70,23 @@ async def parse(
     }
 
 
-def to_markdown(result: dict) -> str:
-    parts = []
-    multi = result["total_pages"] > 1 or len(result["pages"]) > 1
-    for p in result["pages"]:
-        if multi:
-            parts.append(f"<!-- page {p['page']} -->")
-        parts.append(p["markdown"])
-        warn = []
-        if p["truncated"]:
-            warn.append("output truncated at max_tokens")
-        if p["stray_loc_tokens"]:
-            warn.append("model emitted box tokens; they were removed")
-        if warn:
-            parts.append(f"<!-- page {p['page']}: {'; '.join(warn)} -->")
-    return "\n\n".join(parts).strip() + "\n"
+async def read_path(path: str) -> tuple[bytes, str]:
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(documents.read_path, path), READ_TIMEOUT)
+    except TimeoutError:
+        raise documents.DocumentError(
+            f"reading {path} timed out: macOS privacy protection is probably blocking the "
+            "service from that folder. Use the stdio MCP server (paddleocr_service.mcp_stdio) "
+            "or upload the file to /v1/parse as multipart; both read it in your own session."
+        ) from None
 
 
 # ---- MCP -----------------------------------------------------------------------
 
-mcp = MCPServer(
-    name="paddleocr",
-    instructions=(
-        "Local document parser (PaddleOCR-VL-1.8 on Apple MLX). Use parse_document on an "
-        "absolute path to a PDF or image. task='ocr' (default) returns the page text in "
-        "reading order and works on whole pages. For a structured table, chart, formula "
-        "or seal, pass crop=[x0,y0,x1,y1] (fractions of the page) around that element "
-        "with the matching task. task='spotting' returns text lines with pixel boxes."
-    ),
-)
+mcp = MCPServer(name="paddleocr", instructions=tooltext.INSTRUCTIONS)
 
 
-@mcp.tool()
+@mcp.tool(description=tooltext.TOOL_DOC)
 async def parse_document(
     path: str,
     task: str = "ocr",
@@ -114,55 +95,12 @@ async def parse_document(
     output_path: str | None = None,
     max_tokens: int = 4096,
 ) -> str:
-    """Parse a PDF or image file with PaddleOCR-VL and return Markdown.
-
-    Args:
-        path: Absolute path to a PDF, PNG, JPEG, WebP, BMP, GIF or (multi-page) TIFF.
-        task: ocr (page text, default) | table (Markdown table; crop to the table first
-            for whole pages) | chart (chart to data table) | formula (LaTeX) |
-            seal (stamp text) | spotting (each text line with its pixel box, JSON).
-        pages: 1-based page selection such as "1-3,7". Default: all pages
-            (at most 30 per call; split longer documents into ranges).
-        crop: Optional [x0, y0, x1, y1] as fractions of the page (0-1), applied to
-            every selected page, e.g. [0, 0.3, 1, 0.6] for the middle band.
-        output_path: Optional absolute .md (or .json for spotting) path to also write
-            the result to. Long results are always written to a file and summarised.
-        max_tokens: Generation budget per page (default 4096).
-    """
     try:
-        data, name = await asyncio.to_thread(documents.read_path, path)
-        result = await parse(data, name, task, pages, crop, max_tokens, MCP_MAX_PAGES)
-    except (ValueError, FileNotFoundError, PermissionError) as e:
+        data, name = await read_path(path)
+        result = await parse(data, name, task, pages, crop, max_tokens, tooltext.MCP_MAX_PAGES)
+        return tooltext.format_tool_result(result, output_path)
+    except (ValueError, OSError) as e:
         raise ToolError(str(e)) from e
-    if task == "spotting":
-        body = json.dumps(
-            [{"page": p["page"], "width": p["width"], "height": p["height"],
-              "items": p["items"]} for p in result["pages"]],
-            ensure_ascii=False, indent=1,
-        )
-    else:
-        body = to_markdown(result)
-    summary = (
-        f"{name}: task={task}, pages {','.join(str(p['page']) for p in result['pages'])} "
-        f"of {result['total_pages']}, {result['seconds']}s"
-    )
-    if any(p["truncated"] for p in result["pages"]):
-        summary += " (some pages truncated; raise max_tokens)"
-    if output_path is None and len(body) > MCP_INLINE_CHARS:
-        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        ext = ".json" if task == "spotting" else ".md"
-        output_path = str(RESULTS_DIR / f"{Path(name).stem}-{task}-{stamp}{ext}")
-    if output_path:
-        out = Path(output_path).expanduser()
-        if not out.is_absolute():
-            raise ToolError("output_path must be absolute")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(body, encoding="utf-8")
-        summary += f"\nFull result written to {out} ({len(body)} chars)."
-        if len(body) > MCP_INLINE_CHARS:
-            return summary + "\n\nFirst part:\n\n" + body[:4000]
-    return summary + "\n\n" + body
 
 
 # ---- REST ----------------------------------------------------------------------
@@ -193,12 +131,13 @@ async def rest_parse(request: Request) -> JSONResponse:
             if upload is None or not hasattr(upload, "read"):
                 return JSONResponse({"error": "missing 'file' upload"}, status_code=400)
             data, name = await upload.read(), upload.filename or "upload"
-            args = {k: form.get(k) for k in ("task", "pages", "crop", "max_tokens", "format")}
+            args = {k: form.get(k) for k in
+                    ("task", "pages", "crop", "max_tokens", "max_pages", "format")}
         else:
             args = await request.json()
             if "path" not in args:
                 return JSONResponse({"error": "send multipart 'file' or JSON 'path'"}, status_code=400)
-            data, name = await asyncio.to_thread(documents.read_path, args["path"])
+            data, name = await read_path(args["path"])
         crop = args.get("crop")
         if isinstance(crop, str) and crop.strip():
             crop = json.loads(crop)
@@ -208,12 +147,13 @@ async def rest_parse(request: Request) -> JSONResponse:
             pages=args.get("pages") or None,
             crop=crop or None,
             max_tokens=int(args.get("max_tokens") or 4096),
+            max_pages=min(int(args.get("max_pages") or REST_MAX_PAGES), REST_MAX_PAGES),
         )
         if (args.get("format") or "json") == "markdown":
-            return JSONResponse({"file": name, "markdown": to_markdown(result),
+            return JSONResponse({"file": name, "markdown": tooltext.to_markdown(result),
                                  "seconds": result["seconds"]})
         return JSONResponse(result)
-    except (ValueError, FileNotFoundError, json.JSONDecodeError) as e:
+    except (ValueError, OSError) as e:  # includes JSONDecodeError, DocumentError
         return JSONResponse({"error": str(e)}, status_code=400)
 
 

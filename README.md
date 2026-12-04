@@ -4,7 +4,9 @@ Local document parsing with PaddleOCR-VL-1.8 (8-bit MLX) on Apple Silicon.
 One process on `127.0.0.1:8090` serves both:
 
 - a REST API (`/health`, `/v1/parse`)
-- an MCP server (`/mcp`, streamable HTTP, tool `parse_document`)
+- an MCP endpoint (`/mcp`, streamable HTTP, tool `parse_document`)
+
+Claude Code uses a small stdio MCP proxy (`paddleocr_service.mcp_stdio`) instead of `/mcp`; see below.
 
 PDFs are rendered at 200 DPI. PNG, JPEG, WebP, BMP, GIF and multi-page TIFF are also accepted.
 The model loads on the first request (about 0.5 s warm, ~15 s cold) and is unloaded after 15 minutes idle.
@@ -33,21 +35,33 @@ curl -s localhost:8090/v1/parse -H 'content-type: application/json' \
   -d '{"path":"/abs/report.pdf","pages":"1","task":"table","crop":[0.05,0.30,0.95,0.43]}'
 ```
 
-Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `format` (`json` | `markdown`).
+Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`).
+Unreadable or corrupt files return HTTP 400 with an `error` message.
 The JSON response has one entry per page with `markdown`, `raw`, token counts, `truncated` and `stray_loc_tokens`.
 Requests are processed one page at a time on a single MLX thread.
 
 ## MCP
 
-Registered with Claude Code as a user-scoped server:
+Registered with Claude Code as a user-scoped **stdio** server:
 
 ```sh
-claude mcp add --transport http paddleocr http://127.0.0.1:8090/mcp -s user
+claude mcp add paddleocr -s user -- /usr/bin/arch -arm64 \
+  ~/src/paddleocr-service/.venv/bin/python -m paddleocr_service.mcp_stdio
 ```
+
+Why stdio: macOS privacy protection (TCC) blocks the launchd process from `~/Documents`,
+`~/Downloads`, `~/Desktop` and similar folders, and its reads there just block.
+The stdio proxy runs under Claude Code, so it reads files with your terminal's access and
+uploads them to `/v1/parse`. The model still runs only in the launchd service.
+The HTTP `/mcp` endpoint and `/v1/parse` with a JSON `path` read files in the service itself.
+They work for unprotected locations such as `~/src` or external volumes.
+For protected folders they give up after 15 s with an explanatory error.
+Multipart upload works from anywhere.
 
 `parse_document(path, task="ocr", pages=None, crop=None, output_path=None, max_tokens=4096)`.
 It handles at most 30 pages per call. Results longer than 30k characters are written to
 `~/.local/share/paddleocr-service/results/` and the tool returns the path plus a preview.
+`output_path` must be an absolute `.md`, `.json` or `.txt` path.
 
 ## Service
 
@@ -70,7 +84,8 @@ If one job (model load or one page) runs longer than `PADDLEOCR_JOB_TIMEOUT`, th
 
 ```sh
 arch -arm64 .venv/bin/python -m pytest -q tests/test_units.py      # no model needed
-arch -arm64 .venv/bin/python tests/mcp_smoke.py                     # against the running service
+arch -arm64 .venv/bin/python tests/mcp_smoke.py                     # stdio proxy -> running service
+arch -arm64 .venv/bin/python tests/mcp_smoke.py http://127.0.0.1:8090/mcp
 ```
 
 The venv is arm64 (`arch -arm64`); the login shell runs under Rosetta.

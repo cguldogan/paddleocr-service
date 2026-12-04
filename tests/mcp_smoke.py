@@ -1,20 +1,25 @@
-"""MCP smoke test against a running server: initialize, list tools, call parse_document.
+"""MCP smoke test against the running service: list tools, call parse_document.
 
-    .venv/bin/python tests/mcp_smoke.py [http://127.0.0.1:8090/mcp]
+    .venv/bin/python tests/mcp_smoke.py            # stdio proxy (what Claude Code uses)
+    .venv/bin/python tests/mcp_smoke.py http://127.0.0.1:8090/mcp
 """
 
 import asyncio
 import sys
 from pathlib import Path
 
-from mcp import Client
+from mcp import Client, StdioServerParameters
 
-URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8090/mcp"
+URL = sys.argv[1] if len(sys.argv) > 1 else "stdio"
+SERVER = (
+    StdioServerParameters(command=sys.executable, args=["-m", "paddleocr_service.mcp_stdio"])
+    if URL == "stdio" else URL
+)
 FIX = Path(__file__).parent / "fixtures"
 
 
 async def main():
-    async with Client(URL, read_timeout_seconds=300) as client:
+    async with Client(SERVER, read_timeout_seconds=300) as client:
         tools = await client.list_tools()
         names = [t.name for t in tools.tools]
         print("tools:", names)

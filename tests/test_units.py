@@ -63,3 +63,10 @@ def test_chart_rows():
     out = postprocess.render("chart", "Year | Sales\n2020 | 5\n2021 | 7", 10, 10)
     assert out["rows"] == [["Year", "Sales"], ["2020", "5"], ["2021", "7"]]
     assert out["markdown"].startswith("| Year | Sales |")
+
+
+def test_corrupt_files_raise_document_error():
+    with pytest.raises(documents.DocumentError):
+        documents.load_pages(b"%PDF-1.7 garbage", "bad.pdf")
+    with pytest.raises(documents.DocumentError):
+        documents.load_pages(b"not an image", "bad.png")
