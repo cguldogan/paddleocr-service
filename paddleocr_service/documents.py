@@ -75,6 +75,8 @@ class Page:
     # Words from the PDF's own text layer as (text, [x0, y0, x1, y1]) in image
     # pixels, or None when there is no text layer (scans, images).
     words: list[tuple[str, list[float]]] | None = None
+    # Render resolution for PDF pages (PDF_DPI); None for images, whose DPI is unknown.
+    dpi: int | None = None
 
 
 MIN_TEXT_LAYER_CHARS = 20
@@ -86,9 +88,6 @@ def _text_layer_words(page, scale: float) -> list[tuple[str, list[float]]] | Non
         n = tp.count_chars()
         if n < MIN_TEXT_LAYER_CHARS:
             return None
-        full_text = tp.get_text_bounded()
-        if len(full_text) != n:
-            full_text = "".join(tp.get_text_range(i, 1) for i in range(n))
         height = page.get_height()
         words: list[tuple[str, list[float]]] = []
         cur: list[str] = []
@@ -100,7 +99,12 @@ def _text_layer_words(page, scale: float) -> list[tuple[str, list[float]]] | Non
                 words.append(("".join(cur), [round(v, 1) for v in box]))
             cur, box = [], None
 
-        for i, ch in enumerate(full_text):
+        # Read character by character: get_charbox(i) is indexed by pdfium's character
+        # index, and get_text_bounded()/joined ranges do not line up with it (generated
+        # or empty characters shift every later index; boxes ended up >1000 px off).
+        # An empty character is a word break too.
+        for i in range(n):
+            ch = tp.get_text_range(i, 1)
             if not ch or ch.isspace() or ch == "\x00":
                 flush()
                 continue
@@ -256,7 +260,7 @@ class DocumentSource:
                 for p in nums:
                     page = self._pdf[p - 1]
                     img = page.render(scale=scale).to_pil().convert("RGB")
-                    out.append(Page(p, img, _text_layer_words(page, scale)))
+                    out.append(Page(p, img, _text_layer_words(page, scale), PDF_DPI))
         else:
             out = [Page(p, self._frames[p - 1]) for p in nums]
         if self.crop:
@@ -315,7 +319,7 @@ def _crop_page(pg: Page, box: list[float]) -> Page:
             cx, cy = (x0 + x1) / 2 - ox, (y0 + y1) / 2 - oy
             if 0 <= cx < img.size[0] and 0 <= cy < img.size[1]:
                 words.append((text, [x0 - ox, y0 - oy, x1 - ox, y1 - oy]))
-    return Page(pg.number, img, words)
+    return Page(pg.number, img, words, pg.dpi)
 
 
 def _crop(img: Image.Image, box: list[float]) -> Image.Image:

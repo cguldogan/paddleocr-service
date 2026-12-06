@@ -40,10 +40,11 @@ TOOL_DOC = """Parse a PDF or image file with PaddleOCR-VL and return Markdown.
         max_tokens: Generation budget per page (default 4096).
         review: Also build an HTML review page (scan with line boxes next to the text,
             differences marked) and return its URL. Adds a second model pass per page.
-        fast_digital: When True, use a digital PDF's own text layer directly for plain
-            text (guided by layout reading order) and run the VLM only on tables,
-            figures, formulas, or pages without a text layer. Default False (always
-            run OCR and verify against the PDF text layer).
+        fast_digital: When True, copy a digital PDF's own text layer for plain text
+            (in layout reading order) and run the VLM only on tables, figures,
+            formulas and pages without a text layer. Needs layout detection; copied
+            text is not checked. Default False (OCR everything and check it against
+            the PDF text layer).
 
     PDFs that contain their own text are checked against it automatically; the
     result starts with a per-page match summary. Report any differences to the user.
@@ -76,8 +77,19 @@ def check_lines(result: dict) -> list[str]:
 
     if result["task"] == "spotting":
         return []
-    return [summary_line(p["page"], p.get("verification"), p.get("truncated", False))
-            for p in result["pages"]]
+    lines = []
+    for p in result["pages"]:
+        if p.get("source") == "pdf_text_layer":
+            lines.append(f"page {p['page']}: text copied from the PDF's own text layer "
+                         "(fast_digital), not OCR'd; nothing to check.")
+            continue
+        line = summary_line(p["page"], p.get("verification"), p.get("truncated", False))
+        copied = sum(1 for g in p.get("regions") or [] if g.get("source") == "pdf_text_layer")
+        if copied and p.get("verification") is not None:
+            line += (f" (OCR'd regions only; {copied} text block(s) were copied from the "
+                     "PDF text layer and are not checked.)")
+        lines.append(line)
+    return lines
 
 
 def format_tool_result(result: dict, output_path: str | None) -> str:

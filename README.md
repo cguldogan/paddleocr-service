@@ -55,21 +55,27 @@ A band that still loops is split in half once. Text-only pages stay a single who
 Each routed page has `regions` in the JSON result. Turn routing off per request with `layout=false`
 (REST) or for the service with `PADDLEOCR_LAYOUT=0`.
 
-Measured on a 92-page scientific report with a text layer (PDF words found by the OCR; both columns
-scored with the same check):
+Measured on a 92-page scientific report with a text layer (PDF words found by the OCR; all columns
+scored with the same check, same code). Region bands are decoded in batches (`PADDLEOCR_BATCH_SIZE`,
+default 4); batch 1 reads one band at a time:
 
-| page | whole page | region by region |
-|---|---|---|
-| 47 (dense table) | 359/365, 4.5 s (misread IDs) | 365/365, 5.6 s |
-| 61 (large table) | 391/610, 16.7 s | 609/610, 12.1 s |
-| 65 (heatmap) | 33/869, 16.6 s | 685/869, 13.9 s |
-| 67 (large table) | 347/816, 27.2 s | 812/816, 16.2 s |
-| 72 (large table) | 174/688, 16.1 s | 683/688, 13.9 s |
-| 76 (large table) | 144/799, 5.7 s (looped) | 791/799, 15.7 s |
-| 81 (large table) | 185/830, 5.7 s (looped) | 827/830, 18.6 s |
-| 49 (charts) | 311/570, 3.0 s | 530/570, 6.6 s |
-| 58 (figure with small labels) | 88/910, 2.0 s | 393/910, 7.5 s |
-| 5 (text only) | 565/565, 4.1 s | unchanged (no table/figure: one call) |
+| page | whole page | region by region, batch 1 | region by region, batch 4 (default) |
+|---|---|---|---|
+| 47 (dense table) | 359/365, 4.7 s (misread IDs) | 365/365, 4.9 s | 365/365, 4.9 s |
+| 61 (large table) | 391/610, 16.9 s | 609/610, 11.7 s | 609/610, 7.1 s |
+| 65 (heatmap) | 33/869, 17.3 s | 685/869, 12.2 s | 608/869, 9.6 s |
+| 67 (large table) | 347/816, 16.2 s | 812/816, 15.6 s | 812/816, 11.0 s |
+| 72 (large table) | 174/688, 16.5 s | 683/688, 13.5 s | 683/688, 9.8 s |
+| 76 (large table) | 144/799, 4.5 s (looped) | 791/799, 15.6 s | 791/799, 11.3 s |
+| 81 (large table) | 184/830, 4.5 s (looped) | 827/830, 18.8 s | 826/830, 13.3 s |
+| 49 (charts) | 311/570, 3.1 s | 529/570, 5.1 s | 538/570, 4.8 s |
+| 58 (figure with small labels) | 88/910, 2.0 s | 393/910, 7.0 s | 349/910, 7.2 s |
+| 5 (text only) | 565/565, 4.1 s | one whole-page call (no table/figure) | same |
+
+Batched decoding is not bit-identical to one band at a time. Where the model's first token is a near-tie
+(on page 65 the top two first tokens scored the same) it can start on a different line of a figure and
+stop there. At batch 4, pages 58 and 65 lose figure labels; batch 1 restores both. Set
+`PADDLEOCR_BATCH_SIZE=1` for those numbers instead of the speed.
 
 Figure text is still incomplete, and small heatmap values are often read without their decimal point
 (`15` for `.15`); the check reports those. On the degraded scans in the error test (150 dpi scan, fax,
@@ -103,10 +109,10 @@ curl -s localhost:8090/v1/parse -H 'content-type: application/json' \
   -d '{"path":"/abs/report.pdf","pages":"1","task":"table","crop":[0.05,0.30,0.95,0.43]}'
 ```
 
-Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`), `review` (`true` for a review page), `fast_digital` (`true` to use a digital PDF's own text layer for plain text and run the VLM only on tables, figures, formulas, or scans; default `false`).
+Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`), `review` (`true` for a review page), `fast_digital` (`true` to copy a digital PDF's own text layer for pages and blocks of plain text and run the VLM only on tables, figures, formulas and scans; needs the layout model; default `false`). Copied text is not checked against the text layer (it would match itself): such a page has `"source": "pdf_text_layer"` and no `verification`, and on a routed page the copied blocks carry that `source` in `regions` and only the OCR'd blocks are checked.
 Unreadable or corrupt files return HTTP 400 with an `error` message.
 The JSON response has one entry per page with `markdown`, `raw`, token counts, `truncated` and `stray_loc_tokens`.
-Pages and region bands are batched (default batch size 4) on a single MLX thread.
+Pages and region bands are batched (default batch size 4) on a single MLX thread; if a batch fails, its items are retried one by one so only the failing one reports an error.
 
 ## MCP
 
@@ -149,8 +155,9 @@ It handles at most 30 pages per call. Results longer than 30k characters are wri
 | Layout model | `~/.local/share/paddleocr-service/models/PP-DocLayoutV3-mlx`, converted from `PaddlePaddle/PP-DocLayoutV3_safetensors` by `install.sh` (`python -m mlx_vlm.models.pp_doclayout_v3.convert`). Without it, pages are read whole. |
 | Env | `PADDLEOCR_MODEL`, `PADDLEOCR_LAYOUT_MODEL`, `PADDLEOCR_LAYOUT` (0 = off), `PADDLEOCR_BATCH_SIZE` (default 4), `PADDLEOCR_FAST_DIGITAL` (1 = default `fast_digital=true`), `PADDLEOCR_PRELOAD` (1 = load models at startup), `PADDLEOCR_TIME_BUDGET` (s, default 600), `PADDLEOCR_IDLE_UNLOAD` (s, default 900; 0 = keep loaded), `PADDLEOCR_JOB_TIMEOUT` (s) |
 
-One request stops starting new pages after `PADDLEOCR_TIME_BUDGET` seconds (REST: `time_budget`, 0 = no limit)
-and returns the rest as `remaining_pages`/`next_pages` with `stopped_by: "time_budget"`, so an MCP call stays
+One request stops starting new pages after `PADDLEOCR_TIME_BUDGET` seconds (REST: `time_budget`, 0 = no limit;
+pages run in chunks of the batch size, and a chunk is not started if, at the pace of the last one, it would end
+past the budget) and returns the rest as `remaining_pages`/`next_pages` with `stopped_by: "time_budget"`, so an MCP call stays
 inside client timeouts.
 
 ```sh

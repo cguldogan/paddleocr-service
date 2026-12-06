@@ -5,7 +5,8 @@ itself or skips the figure text. Here a layout model (PP-DocLayoutV3) finds the
 blocks; tables are read with the table prompt, figures and text with the OCR
 prompt, each in horizontal bands small enough for the model, cut at blank rows.
 All bands on a page are submitted concurrently so `Engine` batches them together.
-A band that still loops is split in half once.
+A band that still loops is split in half once. Measurements: README, "Pages with tables
+and figures".
 """
 
 from __future__ import annotations
@@ -50,7 +51,10 @@ def is_plain_text_blocks(blocks: list[dict]) -> bool:
 
 
 def text_pixel_budget(crop_size: tuple[int, int]) -> int:
-    """Proportional vision pixel budget for a 200-DPI text crop (~134 DPI target)."""
+    """Proportional vision pixel budget for a 200-DPI text crop (~134 DPI target).
+
+    Only for PDF renders (documents.PDF_DPI); images keep the model's default budget.
+    """
     w, h = crop_size
     return max(MIN_PIXELS, min(MAX_PIXELS, int(w * h * TEXT_PIXEL_RATIO)))
 
@@ -267,8 +271,14 @@ async def read_page(
     max_tokens: int,
     words: list[tuple[str, list[float]]] | None = None,
     fast_digital: bool = False,
+    scale_text: bool = False,
 ) -> dict:
-    """Read a page region by region. Returns fields shaped like a whole-page result."""
+    """Read a page region by region. Returns fields shaped like a whole-page result.
+
+    scale_text: the page is a 200-DPI PDF render, so text crops can be read at the
+    lower text_pixel_budget. Off for images: a scan of unknown (often low) resolution
+    lost words when shrunk further.
+    """
     t0 = time.monotonic()
     planned = plan(blocks)
 
@@ -286,24 +296,28 @@ async def read_page(
             rwords = documents.words_in_box(words, cbox, pad=2.0)
             if rwords:
                 md = documents.words_to_markdown(rwords)
-                return reg, [], md, md
+                return reg, [], md, (md, cbox)
         task = "table" if reg.kind == "table" else "ocr"
         budget = FIGURE_MAX_PIXELS if reg.kind == "figure" else MAX_PIXELS
         pieces = await _read(
-            engine, crop, task, budget, max_tokens, is_text=(reg.kind == "text")
+            engine, crop, task, budget, max_tokens, is_text=scale_text and reg.kind == "text"
         )
         return reg, pieces, _region_markdown(reg.kind, pieces), None
 
     region_outs = await asyncio.gather(*(run_region(reg) for reg in planned))
 
-    out_md, raws, regions_info = [], [], []
+    # check_md is out_md with copied blocks blanked to spaces of the same length, so the
+    # check's spans still index the page markdown (the review page marks them there).
+    out_md, raws, regions_info, check_md, skip_boxes = [], [], [], [], []
     ptok = gen = 0
     looped = truncated = halved = stray = False
-    for reg, pieces, md, digital_raw in region_outs:
+    for reg, pieces, md, digital in region_outs:
         if md:
             out_md.append(md)
-        if digital_raw is not None:
-            raws.append(digital_raw)
+            check_md.append(" " * len(md) if digital is not None else md)
+        if digital is not None:
+            raws.append(digital[0])
+            skip_boxes.append(digital[1])
             regions_info.append({
                 "kind": reg.kind, "box": reg.box, "labels": reg.labels,
                 "reads": 0, "looped": False, "source": "pdf_text_layer",
@@ -321,7 +335,7 @@ async def read_page(
             "kind": reg.kind, "box": reg.box, "labels": reg.labels,
             "reads": len(pieces), "looped": reg_looped,
         })
-    return {
+    out = {
         "markdown": "\n\n".join(out_md),
         "raw": "\n\n".join(raws),
         "stray_loc_tokens": bool(stray),
@@ -333,3 +347,7 @@ async def read_page(
         "seconds": round(time.monotonic() - t0, 2),
         "regions": regions_info,
     }
+    if skip_boxes:
+        # for app._verify_chunk: compare only the OCR'd regions (text-layer copies match themselves)
+        out["_check"] = {"markdown": "\n\n".join(check_md), "skip_boxes": skip_boxes}
+    return out

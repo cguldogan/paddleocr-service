@@ -43,14 +43,6 @@ engine = Engine(
 )
 
 
-def _spotting_budget(fields: dict, max_tokens: int) -> int:
-    floor = max(max_tokens, 4096)
-    gen = fields.get("generated_tokens") or 0
-    if gen > 0 and not fields.get("truncated") and not fields.get("looped"):
-        return min(floor, max(768, gen * 4 + 512))
-    return floor
-
-
 async def _parse_page(
     pg: documents.Page,
     blocks: list[dict] | None,
@@ -62,11 +54,14 @@ async def _parse_page(
 ) -> dict:
     img = pg.image
     # Opt-in digital PDF fast path: plain-text pages with a PDF text layer skip the VLM.
+    # Only when layout detection ran and found no table, figure, formula or seal: without
+    # it a table would come back as loose text lines.
     if (
         fast_digital
         and task == "ocr"
         and pg.words is not None
-        and (not route or regions.is_plain_text_blocks(blocks or []))
+        and route
+        and regions.is_plain_text_blocks(blocks or [])
     ):
         td = time.monotonic()
         md = documents.words_to_markdown(pg.words, blocks)
@@ -85,7 +80,8 @@ async def _parse_page(
 
     if blocks and regions.needs_routing(blocks):
         fields = await regions.read_page(
-            engine, img, blocks, max_tokens, words=pg.words, fast_digital=fast_digital
+            engine, img, blocks, max_tokens, words=pg.words, fast_digital=fast_digital,
+            scale_text=pg.dpi == documents.PDF_DPI,
         )
         fields["seconds"] = round(fields["seconds"] + layout_seconds, 2)
         return fields
@@ -108,7 +104,8 @@ async def _parse_page(
         cbox = regions.content_box(blocks, img.size, pg.words)
         if cbox is not None:
             sub_img = img.crop(tuple(cbox))
-            px_budget = regions.text_pixel_budget(sub_img.size)
+            if pg.dpi == documents.PDF_DPI:   # scans of unknown DPI keep the default
+                px_budget = regions.text_pixel_budget(sub_img.size)
 
     rec = await asyncio.wrap_future(
         engine.submit(sub_img, task, max_tokens, max_pixels=px_budget)
@@ -128,12 +125,24 @@ async def _parse_page(
 def _verify_chunk(
     chunk_pages: list[documents.Page], fields_list: list[dict], task: str
 ) -> list[dict | None]:
-    if task == "spotting":
-        return [None] * len(chunk_pages)
-    return [
-        verify.compare(fields["markdown"], pg.words) if pg.words is not None else None
-        for pg, fields in zip(chunk_pages, fields_list)
-    ]
+    """Check the OCR'd text against the PDF text layer.
+
+    Text copied from the text layer (fast_digital) would match itself, so it is left out:
+    a page taken wholly from it gets no check, and on a routed page only the OCR'd regions
+    are compared, against the PDF words outside the copied blocks.
+    """
+    out: list[dict | None] = []
+    for pg, fields in zip(chunk_pages, fields_list):
+        check = fields.pop("_check", None)
+        if task == "spotting" or pg.words is None or fields.get("source") == "pdf_text_layer":
+            out.append(None)
+        elif check:
+            words = [w for w in pg.words
+                     if not any(documents.words_in_box([w], b, pad=2.0) for b in check["skip_boxes"])]
+            out.append(verify.compare(check["markdown"], words))
+        else:
+            out.append(verify.compare(fields["markdown"], pg.words))
+    return out
 
 
 def _build_and_save_review(
@@ -179,13 +188,17 @@ async def parse(
             else None
         )
 
+        last_chunk = 0.0
         for start in range(0, selected_count, chunk_size):
-            if time_budget and results and time.time() - t0 > time_budget:
+            # Pages run in chunks of batch_size: do not start a chunk that, at the pace of
+            # the last one, would end past the budget (keeps an MCP call inside its timeout).
+            if time_budget and results and time.time() - t0 + last_chunk > time_budget:
                 if next_slice_task is not None:
                     await next_slice_task
                 remaining = src.selected[start:] + remaining
                 break
 
+            tc = time.time()
             chunk_pages = await next_slice_task if next_slice_task is not None else []
             nxt_start = start + chunk_size
             next_slice_task = (
@@ -226,7 +239,7 @@ async def parse(
                             engine.submit(
                                 chunk_pages[idx].image,
                                 "spotting",
-                                _spotting_budget(fields_list[idx], max_tokens),
+                                max(max_tokens, 4096),
                             )
                         )
                         for idx in spot_idxs
@@ -260,6 +273,7 @@ async def parse(
                         "lines": lines,
                         "lines_from_pdf": task != "spotting" and pg.words is not None,
                     })
+            last_chunk = time.time() - tc
     finally:
         if next_slice_task is not None and not next_slice_task.done():
             await asyncio.gather(next_slice_task, return_exceptions=True)

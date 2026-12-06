@@ -60,6 +60,10 @@ def _page_html(p: dict) -> str:
     w, h = p["width"], p["height"]
     v = p.get("verification")
     cls, label = _status(v)
+    if p.get("source") == "pdf_text_layer":
+        cls, label = "na", "copied from the PDF text layer (fast_digital): not checked"
+    elif v is not None and any(g.get("source") == "pdf_text_layer" for g in p.get("regions") or []):
+        label += " · OCR'd blocks only (others copied from the PDF text layer)"
     shapes = []
     from_pdf = p.get("lines_from_pdf")
     for i, it in enumerate(p.get("lines") or []):

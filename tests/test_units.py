@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from paddleocr_service import documents, postprocess, verify
+from paddleocr_service import documents, postprocess, tooltext, verify
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -291,17 +291,164 @@ def test_content_box_and_text_pixel_budget():
     assert regions.text_pixel_budget((1653, 2339)) == regions.MAX_PIXELS
 
 
-def test_fast_digital_parse_without_vlm():
+class _FakeEngine:
+    """Stands in for the MLX engine: fixed layout blocks, canned recognitions."""
+
+    def __init__(self, blocks, text="OCR TEXT"):
+        self.blocks, self.text, self.calls = blocks, text, []
+        self.has_layout, self.batch_size = True, 4
+
+    def _done(self, value):
+        from concurrent.futures import Future
+
+        f = Future()
+        f.set_result(value)
+        return f
+
+    def submit_layout_batch(self, images):
+        return self._done([self.blocks for _ in images])
+
+    def submit(self, image, task, max_tokens, retry=True, max_pixels=None):
+        from paddleocr_service.engine import Recognition
+
+        self.calls.append(task)
+        # a tall region is read in several bands: the text comes back once
+        text = self.text if len(self.calls) == 1 else ""
+        return self._done(Recognition(text, 10, 5, False, 0.1))
+
+
+def _fast_parse(monkeypatch, blocks, layout=True, text="OCR TEXT"):
     import asyncio
     from paddleocr_service import app
 
-    ddata = (FIX / "digital_report.pdf").read_bytes()
-    res = asyncio.run(
-        app.parse(ddata, "digital_report.pdf", layout=False, fast_digital=True)
-    )
+    fake = _FakeEngine(blocks, text)
+    monkeypatch.setattr(app, "engine", fake)
+    data = (FIX / "digital_report.pdf").read_bytes()
+    res = asyncio.run(app.parse(data, "digital_report.pdf", layout=layout, fast_digital=True))
+    return res, fake
+
+
+def test_fast_digital_plain_page_is_copied_and_not_self_checked(monkeypatch):
+    blocks = [{"label": "doc_title", "box": [0, 0, 1700, 220]},
+              {"label": "text", "box": [0, 220, 1700, 2200]}]
+    res, fake = _fast_parse(monkeypatch, blocks)
     [pg] = res["pages"]
-    assert pg["source"] == "pdf_text_layer"
-    assert pg["generated_tokens"] == 0
-    assert pg["verification"]["status"] == "match"
-    assert app._spotting_budget({"generated_tokens": 250, "truncated": False, "looped": False}, 4096) == 1512
-    assert app._spotting_budget({"generated_tokens": 4096, "truncated": True, "looped": False}, 4096) == 4096
+    assert pg["source"] == "pdf_text_layer" and fake.calls == []
+    assert pg["markdown"].startswith("# ")
+    # copied text would match itself: no check, and the summary says so
+    assert pg["verification"] is None
+    [line] = tooltext.check_lines(res)
+    assert "copied from the PDF's own text layer" in line
+    from paddleocr_service import review
+
+    from PIL import Image
+
+    html = review._page_html({**pg, "image": Image.new("RGB", (8, 8), "white"), "lines": []})
+    assert "copied from the PDF text layer" in html and "no PDF text" not in html
+
+
+def test_fast_digital_needs_layout(monkeypatch):
+    # without layout detection a table could not be told apart: OCR the page
+    res, fake = _fast_parse(monkeypatch, [], layout=False)
+    [pg] = res["pages"]
+    assert "source" not in pg and fake.calls == ["ocr"]
+    assert pg["verification"] is not None
+
+
+def test_fast_digital_routed_page_checks_only_ocr_regions(monkeypatch):
+    data = (FIX / "digital_report.pdf").read_bytes()
+    _, [ref], _ = documents.load_pages(data, "digital_report.pdf", "1")
+    w, h = ref.image.size
+    blocks = [{"label": "text", "box": [0, 0, w, h // 2]},
+              {"label": "table", "box": [0, h // 2 + 30, w, h]}]
+    # the copied block is cropped with regions.PAD and matched with 2 px slack
+    lower = [t for t, b in ref.words if (b[1] + b[3]) / 2 > h // 2 + 10 + 2]
+    res, fake = _fast_parse(monkeypatch, blocks, text=" ".join(lower))
+    [pg] = res["pages"]
+    assert "source" not in pg and fake.calls and set(fake.calls) == {"table"}
+    assert [g.get("source") for g in pg["regions"]] == ["pdf_text_layer", None]
+    v = pg["verification"]
+    # only the table's words are checked: the copied upper half is left out
+    assert v["words_total"] < len(ref.words) and v["status"] == "match", v
+    assert "not checked" in tooltext.check_lines(res)[0]
+    # spans of the check index the page markdown (the review page marks them there)
+    res, _ = _fast_parse(monkeypatch, blocks, text=" ".join(lower) + " Bogusword")
+    [pg] = res["pages"]
+    [x] = pg["verification"]["extra"]
+    assert pg["markdown"][x["span"][0]:x["span"][1]] == "Bogusword"
+
+
+def test_time_budget_stops_between_chunks(monkeypatch):
+    import asyncio
+    from paddleocr_service import app
+
+    fake = _FakeEngine([])
+    fake.batch_size = 1
+    monkeypatch.setattr(app, "engine", fake)
+    data = (FIX / "sample.pdf").read_bytes()
+    res = asyncio.run(app.parse(data, "sample.pdf", layout=False, time_budget=1e-6))
+    assert [p["page"] for p in res["pages"]] == [1]
+    assert res["stopped_by"] == "time_budget" and res["next_pages"] == "2-3"
+    res = asyncio.run(app.parse(data, "sample.pdf", layout=False, time_budget=0))
+    assert len(res["pages"]) == 3 and "stopped_by" not in res
+
+
+def test_text_layer_word_boxes_hold_their_words():
+    # word boxes must come from the same character index as the text (pdfium's bulk
+    # text does not line up with get_charbox; that put 26k words of a report in wrong places)
+    import pypdfium2 as pdfium
+
+    for name in ("digital_report.pdf", "tampered_report.pdf"):
+        doc = pdfium.PdfDocument((FIX / name).read_bytes())
+        s = documents.PDF_DPI / 72
+        for page in doc:
+            tp, h = page.get_textpage(), page.get_height()
+            for word, (x0, y0, x1, y1) in documents._text_layer_words(page, s) or []:
+                inside = tp.get_text_bounded(x0 / s - 1, h - y1 / s - 1, x1 / s + 1, h - y0 / s + 1)
+                assert word in inside.replace("\r", "").replace("\n", ""), (name, word)
+
+
+def test_text_layer_empty_characters_keep_index_alignment():
+    # pdfium reports some generated characters as empty strings; they break words, and
+    # every later character keeps its own index for get_charbox (the bulk text does not)
+    chars = list("Totals (") + [""] + list("=) 42 apples and pears")
+
+    class TP:
+        def count_chars(self): return len(chars)
+        def get_text_range(self, i, n): return chars[i]
+        def get_text_bounded(self, *a): return "".join(chars)
+        def get_charbox(self, i): return (10.0 * i, 0.0, 10.0 * i + 8, 10.0)
+        def close(self): pass
+
+    class P:
+        def get_textpage(self): return TP()
+        def get_height(self): return 10.0
+
+    words = documents._text_layer_words(P(), 1.0)
+    assert [w for w, _ in words] == ["Totals", "(", "=)", "42", "apples", "and", "pears"]
+    starts, prev = [], ""
+    for i, c in enumerate(chars):   # index of each word's first character
+        if c.strip() and not prev.strip():
+            starts.append(i)
+        prev = c
+    assert [box[0] for _, box in words] == [10.0 * i for i in starts]
+
+
+def test_find_loop_leaves_repetitive_content_alone():
+    from paddleocr_service.engine import find_loop
+
+    def spot(text, n, step):
+        return "".join(
+            f"{text}<|LOC_100|><|LOC_{100 + i * step}|><|LOC_150|><|LOC_{100 + i * step}|>"
+            f"<|LOC_150|><|LOC_{120 + i * step}|><|LOC_100|><|LOC_{120 + i * step}|>\n"
+            for i in range(n))
+
+    for content in ("Contents\n1 Introduction " + "." * 60,   # dot leaders
+                    "Name: " + "_" * 45, "Section\n" + "-" * 50,
+                    "|" + "---|" * 41,                        # wide table separator
+                    "| a | b |\n" + "| n/a | n/a | n/a | n/a | n/a | n/a | n/a |\n" * 6,
+                    "| " + "0 | " * 45,                       # a row of zero cells
+                    spot("Yes", 8, 30)):                      # same word down a column
+        assert find_loop(content) is None, content[:40]
+    assert find_loop("Title\n" + spot("Stuck", 8, 0)) is not None   # exact repeat
+    assert find_loop("Title\n" + spot("Stuck", 8, 1)) is not None   # creeping boxes

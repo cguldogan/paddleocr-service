@@ -46,21 +46,28 @@ DEFAULT_BATCH_SIZE = 4
 LAYOUT_IMG_SIZE = 1024
 
 # Degenerate repetition ("47 47 47 ...", "|---|---|..." or drifting <|LOC_...|> lines).
-LOOP_MIN_CHARS = 240   # the repeated tail must cover at least this much text
+LOOP_MIN_CHARS = 300   # the repeated tail must cover at least this much text
 LOOP_MIN_REPEATS = 6
-LOOP_SHORT_REPEATS = 40  # non-whitespace 1-4 char tokens ("0", "47 ") caught earlier
+LOOP_SHORT_REPEATS = 40  # 1-4 char units with a letter/digit ("0", "47 ") are caught early
 LOOP_MAX_PERIOD = 320
 LOOP_CHECK_EVERY = 32  # tokens
+# Spotting lines that repeat with coordinates creeping by at most this much (0-1000 grid)
+# per repeat are a loop; the same text at a new line position (a column of "Yes") is not.
+LOOP_LOC_MAX_DRIFT = 4
 RETRY_REPETITION_PENALTY = 1.05
 LAYOUT_CONF = 0.5
 
-_LOC_RE = re.compile(r"<\|LOC_\d+\|>")
+_LOC_RE = re.compile(r"<\|LOC_(\d+)\|>")
 _LOC_NORM = "<|LOC_000|>"
 _TAIL_WINDOW = LOOP_MAX_PERIOD * LOOP_MIN_REPEATS + LOOP_MIN_CHARS + 512
 
 
 def _normalize_loc(s: str, base: int = 0) -> tuple[str, list[int] | None]:
-    """Canonicalize `<|LOC_...|>` coordinates so drifting spotting loops match."""
+    """Canonicalize `<|LOC_...|>` coordinates so drifting spotting loops match.
+
+    Returns the normalized text and, if anything changed, a map from each normalized
+    offset (plus one past the end) to the offset in `s` (shifted by `base`).
+    """
     if "<|LOC_" not in s:
         return s, None
     chars: list[str] = []
@@ -81,6 +88,18 @@ def _normalize_loc(s: str, base: int = 0) -> tuple[str, list[int] | None]:
     return "".join(chars), offsets
 
 
+def _loc_drift_ok(text: str, spans: list[tuple[int, int]]) -> bool:
+    """True if the LOC coordinates of consecutive repeats move by at most LOOP_LOC_MAX_DRIFT."""
+    prev = None
+    for a, b in spans:
+        cur = [int(v) for v in _LOC_RE.findall(text[a:b])]
+        if prev is not None and (len(cur) != len(prev) or any(
+                abs(x - y) > LOOP_LOC_MAX_DRIFT for x, y in zip(cur, prev))):
+            return False
+        prev = cur
+    return True
+
+
 def find_loop(text: str) -> int | None:
     """If `text` ends in a repetition loop, return the offset where the loop starts."""
     if len(text) < LOOP_SHORT_REPEATS:
@@ -95,10 +114,18 @@ def find_loop(text: str) -> int | None:
             k += 1
         hit = (
             (k >= LOOP_MIN_REPEATS and k * p >= LOOP_MIN_CHARS)
-            or (p <= 4 and k >= LOOP_SHORT_REPEATS and bool(unit.strip()))
+            # dot leaders, underscores, rules (no letter or digit) and table cells ("0 | ")
+            # are content; those still count as a loop past LOOP_MIN_CHARS
+            or (p <= 4 and k >= LOOP_SHORT_REPEATS and "|" not in unit
+                and any(c.isalnum() for c in unit))
         )
         if not hit:
             continue
+        if tail_map is not None and _LOC_NORM in unit:
+            n = len(tail)
+            spans = [(tail_map[n - (r + 1) * p], tail_map[n - r * p]) for r in range(k)]
+            if not _loc_drift_ok(text, spans[::-1]):
+                continue
         # Walk back over the full repeated run, keeping one copy of `unit`.
         full, full_map = (
             (tail, tail_map) if raw_tail_start == 0 else _normalize_loc(text, 0)
@@ -273,36 +300,12 @@ class Engine:
                     if payload.set_running_or_notify_cancel():
                         self._busy_since = time.monotonic()
                         payload.set_result(self._layout_many(extra))
-                elif kind == "layout":
-                    batch = self._coalesce("layout", payload)
-                    active = [(f, im) for f, im in batch if f.set_running_or_notify_cancel()]
+                elif kind in ("layout", "recognize"):
+                    fn = self._layout_chunk if kind == "layout" else self._recognize_batch
+                    batch = self._coalesce(kind, payload)
+                    active = [(f, x) for f, x in batch if f.set_running_or_notify_cancel()]
                     for i in range(0, len(active), self.batch_size):
-                        chunk = active[i:i + self.batch_size]
-                        self._busy_since = time.monotonic()
-                        try:
-                            outs = self._layout_chunk([im for _, im in chunk])
-                            for (f, _), res in zip(chunk, outs):
-                                f.set_result(res)
-                        except BaseException as e:
-                            log.exception("layout failed")
-                            for f, _ in chunk:
-                                if not f.done():
-                                    f.set_exception(e)
-                elif kind == "recognize":
-                    batch = self._coalesce("recognize", payload)
-                    active = [(f, sp) for f, sp in batch if f.set_running_or_notify_cancel()]
-                    for i in range(0, len(active), self.batch_size):
-                        chunk = active[i:i + self.batch_size]
-                        self._busy_since = time.monotonic()
-                        try:
-                            outs = self._recognize_batch([sp for _, sp in chunk])
-                            for (f, _), res in zip(chunk, outs):
-                                f.set_result(res)
-                        except BaseException as e:
-                            log.exception("recognition failed")
-                            for f, _ in chunk:
-                                if not f.done():
-                                    f.set_exception(e)
+                        self._run_chunk(kind, fn, active[i:i + self.batch_size])
             except BaseException as e:
                 log.exception("worker job %s failed", kind)
                 if isinstance(payload, Future) and not payload.done():
@@ -310,6 +313,25 @@ class Engine:
             finally:
                 self._busy_since = None
                 self._last_used = time.monotonic()
+
+    def _run_chunk(self, kind: str, fn, chunk: list) -> None:
+        """Run one batch. If it fails, run its items one by one, so a bad item (which may
+        belong to another request) fails only its own future."""
+        self._busy_since = time.monotonic()
+        try:
+            outs = fn([x for _, x in chunk])
+            for (f, _), res in zip(chunk, outs):
+                f.set_result(res)
+            return
+        except BaseException as e:
+            if len(chunk) == 1:
+                log.exception("%s failed", kind)
+                chunk[0][0].set_exception(e)
+                return
+            log.warning("%s batch of %d failed (%s); retrying items one by one",
+                        kind, len(chunk), e)
+        for f, x in chunk:
+            self._run_chunk(kind, fn, [(f, x)])
 
     def _watchdog(self):
         # A page takes seconds; a job stuck this long means the MLX thread is wedged.
@@ -338,14 +360,14 @@ class Engine:
         log.info("model loaded from %s in %.1fs", self.model_path, time.time() - t)
 
     def _load_layout(self):
-        import mlx.core as mx
         from mlx_vlm.utils import load_model
 
         t = time.time()
+        # float32 and the upstream preprocessing (see _layout_chunk): fp16 with bilinear
+        # resizing moved block edges by up to ~700 px and dropped blocks on dense pages.
         self._layout_model = load_model(Path(self.layout_path))
-        self._layout_model.set_dtype(mx.float16)
         self._layout_model.eval()
-        log.info("layout model loaded (fp16) from %s in %.1fs", self.layout_path, time.time() - t)
+        log.info("layout model loaded from %s in %.1fs", self.layout_path, time.time() - t)
 
     def _unload(self):
         import mlx.core as mx
@@ -372,15 +394,16 @@ class Engine:
             self._load_layout()
         t = time.time()
         sizes = [im.size for im in images]
+        # Same preprocessing as PP-DocLayoutV3 Model.detect (PIL default resampling, float32).
         arrs = [
             np.asarray(
                 (im if im.mode == "RGB" else im.convert("RGB")).resize(
-                    (LAYOUT_IMG_SIZE, LAYOUT_IMG_SIZE), Image.Resampling.BILINEAR
+                    (LAYOUT_IMG_SIZE, LAYOUT_IMG_SIZE)
                 )
-            )
+            ).astype(np.float32) / 255.0
             for im in images
         ]
-        x = mx.array(np.stack(arrs), dtype=mx.float16) * mx.array(1.0 / 255.0, dtype=mx.float16)
+        x = mx.array(np.stack(arrs))
         raw = self._layout_model(pixel_values=x)
         mx.eval(raw["logits"], raw["pred_boxes"], raw["order_logits"])
         logits_np = np.array(raw["logits"].astype(mx.float32))
@@ -544,6 +567,10 @@ class Engine:
                     logits_processors=lps,
                 )
                 detoks = {u: make_streaming_detokenizer(self._processor) for u in uids}
+                # Loop checks decode the recent token ids directly: the SPM detokenizer only
+                # moves text into .text at a word start, so a run like "0000…" never showed.
+                tokenizer = getattr(self._processor, "tokenizer", self._processor)
+                toks = {u: [] for u in uids}
                 counts = {u: 0 for u in uids}
                 hit_len = {u: False for u in uids}
                 evicted = set()
@@ -561,10 +588,10 @@ class Engine:
                             hit_len[u] = True
                         d = detoks[u]
                         d.add_token(r.token)
+                        toks[u].append(r.token)
                         if r.finish_reason is None and counts[u] % LOOP_CHECK_EVERY == 0:
-                            cur = d.text
-                            tail = cur[-_TAIL_WINDOW:] if len(cur) > _TAIL_WINDOW else cur
-                            if find_loop(tail) is not None:
+                            tail = tokenizer.decode(toks[u][-_TAIL_WINDOW:])
+                            if find_loop(tail[-_TAIL_WINDOW:]) is not None:
                                 evicted.add(u)
                                 gen.remove(u)
             finally:
@@ -576,6 +603,8 @@ class Engine:
             d.finalize()
             text = d.text
             loop_at = find_loop(text)
+            if loop_at is None and u in evicted:   # stopped mid-stream: always report it
+                loop_at = len(text)
             results.append((text, counts[u], hit_len[u], loop_at))
         return results
 
