@@ -345,6 +345,7 @@ def test_fast_digital_plain_page_is_copied_and_not_self_checked(monkeypatch):
 
     html = review._page_html({**pg, "image": Image.new("RGB", (8, 8), "white"), "lines": []})
     assert "copied from the PDF text layer" in html and "no PDF text" not in html
+    assert "nothing was OCR'd" in html and "where the OCR differs" not in html
 
 
 def test_fast_digital_needs_layout(monkeypatch):
@@ -361,8 +362,8 @@ def test_fast_digital_routed_page_checks_only_ocr_regions(monkeypatch):
     w, h = ref.image.size
     blocks = [{"label": "text", "box": [0, 0, w, h // 2]},
               {"label": "table", "box": [0, h // 2 + 30, w, h]}]
-    # the copied block is cropped with regions.PAD and matched with 2 px slack
-    lower = [t for t, b in ref.words if (b[1] + b[3]) / 2 > h // 2 + 10 + 2]
+    # the copied block takes the words whose center is in its box, with 2 px slack
+    lower = [t for t, b in ref.words if (b[1] + b[3]) / 2 > h // 2 + 2]
     res, fake = _fast_parse(monkeypatch, blocks, text=" ".join(lower))
     [pg] = res["pages"]
     assert "source" not in pg and fake.calls and set(fake.calls) == {"table"}
@@ -452,3 +453,99 @@ def test_find_loop_leaves_repetitive_content_alone():
         assert find_loop(content) is None, content[:40]
     assert find_loop("Title\n" + spot("Stuck", 8, 0)) is not None   # exact repeat
     assert find_loop("Title\n" + spot("Stuck", 8, 1)) is not None   # creeping boxes
+
+
+def _spot_line(text, y):
+    return (f"{text}<|LOC_100|><|LOC_{y}|><|LOC_300|><|LOC_{y}|>"
+            f"<|LOC_300|><|LOC_{y + 20}|><|LOC_100|><|LOC_{y + 20}|>")
+
+
+def test_find_loop_spotting_after_real_identical_cells():
+    from paddleocr_service.engine import _TAIL_WINDOW, find_loop
+
+    head = "Header<|LOC_10|><|LOC_10|><|LOC_90|><|LOC_10|><|LOC_90|><|LOC_30|><|LOC_10|><|LOC_30|>\n"
+    real = [_spot_line("Yes", y) for y in (100, 130)]     # two real cells, 30 apart
+    # stuck on the next cell, creeping one step a line: still a loop
+    stuck = [_spot_line("Yes", 160 + i) for i in range(20)]
+    txt = head + "\n".join(real + stuck)
+    at = find_loop(txt)
+    assert at is not None
+    assert txt[:at].count("Yes") == 3 and "LOC_130" in txt[:at]
+    # a run longer than the tail window: the walk back stops at the real cells too
+    stuck = [_spot_line("Yes", 160 + i % 3) for i in range(80)]
+    txt = head + "\n".join(real + stuck)
+    assert len(txt) > _TAIL_WINDOW + len(head) + 200
+    at = find_loop(txt)
+    assert at is not None and txt[:at].count("Yes") == 3
+
+
+def _words_page():
+    w = lambda t, x, y: (t, [float(x), float(y), float(x + 80), float(y + 20)])
+    words = [w("Alpha", 10, 10), w("Omega", 530, 10), w("Beta", 10, 40), w("Psi", 530, 40),
+             w("Caption", 10, 410),
+             w("Header", 10, 432)]            # table header, center 2 px below the caption box
+    blocks = [{"label": "text", "box": [0, 0, 500, 70]},
+              {"label": "text", "box": [520, 0, 1000, 70]},
+              {"label": "figure_title", "box": [0, 405, 1000, 435]},
+              {"label": "table", "box": [0, 438, 1000, 800]}]
+    return words, blocks
+
+
+def test_fast_digital_routed_regions_keep_block_order_and_stay_out_of_tables():
+    import asyncio
+
+    from PIL import Image
+
+    from paddleocr_service import regions
+
+    words, blocks = _words_page()
+    [text_reg, _] = regions.plan(blocks)
+    assert len(text_reg.blocks) == 3          # the two columns and the caption merged
+    img = Image.new("RGB", (1000, 800), "white")
+    img.paste((0, 0, 0), (10, 432, 90, 452))  # ink in the table, so it is read
+    fake = _FakeEngine(blocks, text="Header")
+    out = asyncio.run(regions.read_page(fake, img, blocks, 100, words=words, fast_digital=True))
+    md = out["markdown"]
+    # column by column, as the layout reads them; not "Alpha Omega / Beta Psi"
+    assert [md.index(t) for t in ("Alpha", "Beta", "Omega", "Psi")] == sorted(
+        md.index(t) for t in ("Alpha", "Beta", "Omega", "Psi"))
+    # the table's header stays with the table: not copied with the caption, and checked
+    assert md.count("Header") == 1 and md.endswith("Caption\n\nHeader") and fake.calls == ["table"]
+    assert out["_check"]["skip_words"] == [0, 1, 2, 3, 4]
+
+
+def test_content_box_keeps_ink_the_layout_missed():
+    from PIL import Image, ImageDraw
+
+    from paddleocr_service import regions
+
+    img = Image.new("L", (1000, 1400), 255)
+    d = ImageDraw.Draw(img)
+    d.rectangle([100, 100, 900, 600], fill=0)      # the detected text block
+    d.rectangle([700, 1250, 860, 1300], fill=90)   # a stamp the layout model missed
+    img.putpixel((5, 1395), 0)                     # a lone speck does not count
+    blocks = [{"label": "text", "box": [100, 100, 900, 600]}]
+    assert regions.content_box(blocks, img.size)[3] < 700
+    cbox = regions.content_box(blocks, img.size, img=img)
+    assert cbox is not None and cbox[3] >= 1300 and cbox[0] > 5
+
+
+def test_time_budget_stop_ignores_an_unread_page_that_fails(monkeypatch):
+    import asyncio
+
+    from paddleocr_service import app
+
+    fake = _FakeEngine([])
+    fake.batch_size = 1
+    monkeypatch.setattr(app, "engine", fake)
+    real = documents.DocumentSource.load_slice
+
+    def load_slice(self, start, stop):
+        if start > 0:
+            raise documents.DocumentError("page 2 is broken")
+        return real(self, start, stop)
+
+    monkeypatch.setattr(documents.DocumentSource, "load_slice", load_slice)
+    data = (FIX / "sample.pdf").read_bytes()
+    res = asyncio.run(app.parse(data, "sample.pdf", layout=False, time_budget=1e-6))
+    assert [p["page"] for p in res["pages"]] == [1] and res["stopped_by"] == "time_budget"

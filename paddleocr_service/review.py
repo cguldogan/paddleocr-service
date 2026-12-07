@@ -56,6 +56,14 @@ def _status(v: dict | None) -> tuple[str, str]:
     return "bad", " · ".join(parts) + f" · numbers {v['numbers_matched']}/{v['numbers_total']}"
 
 
+def _caption(p: dict) -> str:
+    if p.get("source") == "pdf_text_layer":
+        return "Line boxes and text both come from the PDF text layer; nothing was OCR'd."
+    if p.get("lines_from_pdf"):
+        return "Line boxes come from the PDF text; red marks show where the OCR differs."
+    return "Click a line box to see what was read there."
+
+
 def _page_html(p: dict) -> str:
     w, h = p["width"], p["height"]
     v = p.get("verification")
@@ -110,7 +118,7 @@ def _page_html(p: dict) -> str:
     <figure><div class="stage">
       <img src="{_img_data_uri(p['image'])}" width="{w}" height="{h}" alt="page {p['page']}">
       <svg viewBox="0 0 {w} {h}" preserveAspectRatio="none">{''.join(shapes)}</svg>
-    </div><figcaption class="sel">{'Line boxes come from the PDF text; red marks show where the OCR differs.' if p.get('lines_from_pdf') else 'Click a line box to see what was read there.'}</figcaption></figure>
+    </div><figcaption class="sel">{_caption(p)}</figcaption></figure>
     <div class="text"><pre>{text}</pre>{diff}</div>
   </div>
 </section>"""

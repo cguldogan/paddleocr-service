@@ -101,7 +101,7 @@ async def _parse_page(
 
     sub_img, px_budget = img, None
     if task == "ocr" and blocks:
-        cbox = regions.content_box(blocks, img.size, pg.words)
+        cbox = regions.content_box(blocks, img.size, pg.words, img=img)
         if cbox is not None:
             sub_img = img.crop(tuple(cbox))
             if pg.dpi == documents.PDF_DPI:   # scans of unknown DPI keep the default
@@ -137,8 +137,8 @@ def _verify_chunk(
         if task == "spotting" or pg.words is None or fields.get("source") == "pdf_text_layer":
             out.append(None)
         elif check:
-            words = [w for w in pg.words
-                     if not any(documents.words_in_box([w], b, pad=2.0) for b in check["skip_boxes"])]
+            skip = set(check["skip_words"])
+            words = [w for j, w in enumerate(pg.words) if j not in skip]
             out.append(verify.compare(check["markdown"], words))
         else:
             out.append(verify.compare(fields["markdown"], pg.words))
@@ -188,13 +188,15 @@ async def parse(
             else None
         )
 
-        last_chunk = 0.0
+        last_chunk, last_n = 0.0, 0
         for start in range(0, selected_count, chunk_size):
             # Pages run in chunks of batch_size: do not start a chunk that, at the pace of
             # the last one, would end past the budget (keeps an MCP call inside its timeout).
-            if time_budget and results and time.time() - t0 + last_chunk > time_budget:
-                if next_slice_task is not None:
-                    await next_slice_task
+            # The prefetched slice is left to `finally`: a page we will not read must not
+            # fail the call.
+            n_next = min(chunk_size, selected_count - start)
+            if (time_budget and results and last_n
+                    and time.time() - t0 + last_chunk * n_next / last_n > time_budget):
                 remaining = src.selected[start:] + remaining
                 break
 
@@ -273,9 +275,9 @@ async def parse(
                         "lines": lines,
                         "lines_from_pdf": task != "spotting" and pg.words is not None,
                     })
-            last_chunk = time.time() - tc
+            last_chunk, last_n = time.time() - tc, len(chunk_pages)
     finally:
-        if next_slice_task is not None and not next_slice_task.done():
+        if next_slice_task is not None:
             await asyncio.gather(next_slice_task, return_exceptions=True)
         await asyncio.to_thread(src.close)
 

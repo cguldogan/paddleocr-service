@@ -39,6 +39,7 @@ class Region:
     kind: str                   # table | figure | text
     box: list[int]
     labels: list[str] = field(default_factory=list)
+    blocks: list[dict] = field(default_factory=list)   # layout blocks in reading order
 
 
 def needs_routing(blocks: list[dict]) -> bool:
@@ -76,8 +77,13 @@ def content_box(
     page_size: tuple[int, int],
     words: list[tuple[str, list[float]]] | None = None,
     pad: int = PAGE_CROP_PAD,
+    img: Image.Image | None = None,
 ) -> list[int] | None:
-    """Bounding box covering all detected blocks (and PDF words, if any), or None if ~full page."""
+    """Bounding box covering all detected blocks, PDF words and ink, or None if ~full page.
+
+    `img` adds the page's ink bounding box, so a stamp, margin note or faint footer the
+    layout model missed is not cropped away (on scans there are no PDF words to catch it).
+    """
     if not blocks:
         return None
     w, h = page_size
@@ -90,6 +96,11 @@ def content_box(
         y0 = min(y0, int(min(wb[1] for _, wb in words)))
         x1 = max(x1, int(max(wb[2] for _, wb in words)) + 1)
         y1 = max(y1, int(max(wb[3] for _, wb in words)) + 1)
+    if img is not None:
+        ink = ink_box(img)
+        if ink is not None:
+            x0, y0 = min(x0, ink[0]), min(y0, ink[1])
+            x1, y1 = max(x1, ink[2]), max(y1, ink[3])
     box = [max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)]
     if box[2] <= box[0] or box[3] <= box[1] or _area(box) >= int(0.85 * w * h):
         return None
@@ -118,10 +129,40 @@ def plan(blocks: list[dict]) -> list[Region]:
             if not any(_inter(merged, s) > 0.02 * _area(s) for s in special):
                 cur.box = merged
                 cur.labels.append(b["label"])
+                cur.blocks.append(b)
                 continue
-        cur = Region(kind, list(b["box"]), [b["label"]])
+        cur = Region(kind, list(b["box"]), [b["label"]], [b])
         regions.append(cur)
     return regions
+
+
+def _copy_plan(
+    planned: list[Region], blocks: list[dict], words: list[tuple[str, list[float]]]
+) -> dict[int, list[int]]:
+    """For fast_digital: which text-layer words each plain text region copies.
+
+    A word goes to the first region whose box holds its center, with 2 px slack rather
+    than the crop padding (a caption close above a table must not take the table's
+    header); never to one inside a table or figure box, and to one region only.
+    Returns {region index: word indexes}.
+    """
+    special = [b["box"] for b in blocks if b["label"] in TABLE_LABELS | FIGURE_LABELS]
+
+    def inside(c, box, pad=0.0):
+        return box[0] - pad <= c[0] <= box[2] + pad and box[1] - pad <= c[1] <= box[3] + pad
+
+    centers = [((wb[0] + wb[2]) * 0.5, (wb[1] + wb[3]) * 0.5) for _, wb in words]
+    free = [not any(inside(c, s) for s in special) for c in centers]
+    out: dict[int, list[int]] = {}
+    for i, reg in enumerate(planned):
+        if reg.kind != "text" or "formula" in reg.labels:
+            continue
+        idxs = [j for j, c in enumerate(centers) if free[j] and inside(c, reg.box, 2.0)]
+        if idxs:
+            for j in idxs:
+                free[j] = False
+            out[i] = idxs
+    return out
 
 
 def _ink_rows(img: Image.Image, thr: int = 200) -> np.ndarray:
@@ -179,6 +220,17 @@ def has_ink(img: Image.Image, thr: int = 200) -> bool:
 
 
 _has_ink = has_ink
+
+
+def ink_box(img: Image.Image, thr: int = 200, min_px: int = 2) -> list[int] | None:
+    """Bounding box of the rows and columns holding at least `min_px` dark pixels."""
+    gray = img if img.mode == "L" else img.convert("L")
+    dark = np.asarray(gray) < thr
+    rows = np.flatnonzero(dark.sum(axis=1) >= min_px)
+    cols = np.flatnonzero(dark.sum(axis=0) >= min_px)
+    if not len(rows) or not len(cols):
+        return None
+    return [int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1]
 
 
 @dataclass
@@ -281,22 +333,17 @@ async def read_page(
     """
     t0 = time.monotonic()
     planned = plan(blocks)
+    copied = _copy_plan(planned, blocks, words) if fast_digital and words else {}
 
-    async def run_region(reg: Region):
+    async def run_region(i: int, reg: Region):
+        if i in copied:
+            idxs = copied[i]
+            md = documents.words_to_markdown([words[j] for j in idxs], reg.blocks)
+            return reg, [], md, (md, idxs)
         x0, y0, x1, y1 = reg.box
         cbox = [max(0, x0 - PAD), max(0, y0 - PAD),
                 min(img.width, x1 + PAD), min(img.height, y1 + PAD)]
         crop = img.crop(tuple(cbox))
-        if (
-            fast_digital
-            and words
-            and reg.kind == "text"
-            and "formula" not in reg.labels
-        ):
-            rwords = documents.words_in_box(words, cbox, pad=2.0)
-            if rwords:
-                md = documents.words_to_markdown(rwords)
-                return reg, [], md, (md, cbox)
         task = "table" if reg.kind == "table" else "ocr"
         budget = FIGURE_MAX_PIXELS if reg.kind == "figure" else MAX_PIXELS
         pieces = await _read(
@@ -304,11 +351,11 @@ async def read_page(
         )
         return reg, pieces, _region_markdown(reg.kind, pieces), None
 
-    region_outs = await asyncio.gather(*(run_region(reg) for reg in planned))
+    region_outs = await asyncio.gather(*(run_region(i, reg) for i, reg in enumerate(planned)))
 
     # check_md is out_md with copied blocks blanked to spaces of the same length, so the
     # check's spans still index the page markdown (the review page marks them there).
-    out_md, raws, regions_info, check_md, skip_boxes = [], [], [], [], []
+    out_md, raws, regions_info, check_md, skip_words = [], [], [], [], []
     ptok = gen = 0
     looped = truncated = halved = stray = False
     for reg, pieces, md, digital in region_outs:
@@ -317,7 +364,7 @@ async def read_page(
             check_md.append(" " * len(md) if digital is not None else md)
         if digital is not None:
             raws.append(digital[0])
-            skip_boxes.append(digital[1])
+            skip_words.extend(digital[1])
             regions_info.append({
                 "kind": reg.kind, "box": reg.box, "labels": reg.labels,
                 "reads": 0, "looped": False, "source": "pdf_text_layer",
@@ -347,7 +394,8 @@ async def read_page(
         "seconds": round(time.monotonic() - t0, 2),
         "regions": regions_info,
     }
-    if skip_boxes:
-        # for app._verify_chunk: compare only the OCR'd regions (text-layer copies match themselves)
-        out["_check"] = {"markdown": "\n\n".join(check_md), "skip_boxes": skip_boxes}
+    if skip_words:
+        # for app._verify_chunk: compare only the OCR'd regions (text-layer copies match
+        # themselves); skip_words are indexes into `words`
+        out["_check"] = {"markdown": "\n\n".join(check_md), "skip_words": sorted(skip_words)}
     return out

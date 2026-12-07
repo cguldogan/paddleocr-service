@@ -88,16 +88,13 @@ def _normalize_loc(s: str, base: int = 0) -> tuple[str, list[int] | None]:
     return "".join(chars), offsets
 
 
-def _loc_drift_ok(text: str, spans: list[tuple[int, int]]) -> bool:
-    """True if the LOC coordinates of consecutive repeats move by at most LOOP_LOC_MAX_DRIFT."""
-    prev = None
-    for a, b in spans:
-        cur = [int(v) for v in _LOC_RE.findall(text[a:b])]
-        if prev is not None and (len(cur) != len(prev) or any(
-                abs(x - y) > LOOP_LOC_MAX_DRIFT for x, y in zip(cur, prev))):
-            return False
-        prev = cur
-    return True
+def _locs(text: str, span: tuple[int, int]) -> list[int]:
+    return [int(v) for v in _LOC_RE.findall(text[span[0]:span[1]])]
+
+
+def _loc_close(a: list[int], b: list[int]) -> bool:
+    """True if two repeats carry the same LOC coordinates, give or take LOOP_LOC_MAX_DRIFT."""
+    return len(a) == len(b) and all(abs(x - y) <= LOOP_LOC_MAX_DRIFT for x, y in zip(a, b))
 
 
 def find_loop(text: str) -> int | None:
@@ -107,10 +104,21 @@ def find_loop(text: str) -> int | None:
     raw_tail_start = max(0, len(text) - _TAIL_WINDOW)
     tail, tail_map = _normalize_loc(text[raw_tail_start:], raw_tail_start)
     max_p = min(LOOP_MAX_PERIOD, len(tail) // 2)
+    n = len(tail)
     for p in range(1, max_p + 1):
         unit = tail[-p:]
+        # Spotting lines repeat with drifting coordinates: a repeat only extends the run
+        # if its LOC values stay within LOOP_LOC_MAX_DRIFT of the next one, so real
+        # identical cells further up a column (a bigger jump) end the run there.
+        has_loc = tail_map is not None and _LOC_NORM in unit
+        prev = _locs(text, (tail_map[n - p], tail_map[n])) if has_loc else None
         k = 1
-        while (k + 1) * p <= len(tail) and tail[-(k + 1) * p:-k * p] == unit:
+        while (k + 1) * p <= n and tail[-(k + 1) * p:-k * p] == unit:
+            if has_loc:
+                cur = _locs(text, (tail_map[n - (k + 1) * p], tail_map[n - k * p]))
+                if not _loc_close(cur, prev):
+                    break
+                prev = cur
             k += 1
         hit = (
             (k >= LOOP_MIN_REPEATS and k * p >= LOOP_MIN_CHARS)
@@ -121,17 +129,17 @@ def find_loop(text: str) -> int | None:
         )
         if not hit:
             continue
-        if tail_map is not None and _LOC_NORM in unit:
-            n = len(tail)
-            spans = [(tail_map[n - (r + 1) * p], tail_map[n - r * p]) for r in range(k)]
-            if not _loc_drift_ok(text, spans[::-1]):
-                continue
-        # Walk back over the full repeated run, keeping one copy of `unit`.
+        # Walk back over the full repeated run (same drift rule), keeping one copy of `unit`.
         full, full_map = (
             (tail, tail_map) if raw_tail_start == 0 else _normalize_loc(text, 0)
         )
         start = len(full) - k * p
         while start - p >= 0 and full[start - p:start] == unit:
+            if has_loc:
+                cur = _locs(text, (full_map[start - p], full_map[start]))
+                if not _loc_close(cur, prev):
+                    break
+                prev = cur
             start -= p
         keep_end = start + p
         return full_map[keep_end] if full_map is not None else keep_end

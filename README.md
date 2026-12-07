@@ -51,7 +51,9 @@ read region by region:
 - charts and images with the OCR prompt in smaller bands, marked `<!-- text read from a figure; may be incomplete -->`
 - the text around them as one crop
 
-A band that still loops is split in half once. Text-only pages stay a single whole-page call.
+A band that still loops is split in half once. Text-only pages stay a single whole-page call,
+cropped to the detected blocks, the PDF words and the page's ink (so a stamp or margin note the
+layout model misses is still read); a page whose ink reaches the edges, like a phone photo, is not cropped.
 Each routed page has `regions` in the JSON result. Turn routing off per request with `layout=false`
 (REST) or for the service with `PADDLEOCR_LAYOUT=0`.
 
@@ -109,7 +111,7 @@ curl -s localhost:8090/v1/parse -H 'content-type: application/json' \
   -d '{"path":"/abs/report.pdf","pages":"1","task":"table","crop":[0.05,0.30,0.95,0.43]}'
 ```
 
-Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`), `review` (`true` for a review page), `fast_digital` (`true` to copy a digital PDF's own text layer for pages and blocks of plain text and run the VLM only on tables, figures, formulas and scans; needs the layout model; default `false`). Copied text is not checked against the text layer (it would match itself): such a page has `"source": "pdf_text_layer"` and no `verification`, and on a routed page the copied blocks carry that `source` in `regions` and only the OCR'd blocks are checked.
+Fields: `task`, `pages` (`"1-3,7"`), `crop`, `max_tokens` (default 4096 per page), `max_pages` (≤ 200), `format` (`json` | `markdown`), `review` (`true` for a review page), `fast_digital` (`true` to copy a digital PDF's own text layer for pages and blocks of plain text and run the VLM only on tables, figures, formulas and scans; needs the layout model; default `false`). Copied text is not checked against the text layer (it would match itself): such a page has `"source": "pdf_text_layer"` and no `verification`, and on a routed page the copied blocks carry that `source` in `regions` and only the OCR'd blocks are checked. A copied block takes the PDF words inside it (each word once, none inside a table or figure box) in the layout model's reading order, so side-by-side columns stay apart.
 Unreadable or corrupt files return HTTP 400 with an `error` message.
 The JSON response has one entry per page with `markdown`, `raw`, token counts, `truncated` and `stray_loc_tokens`.
 Pages and region bands are batched (default batch size 4) on a single MLX thread; if a batch fails, its items are retried one by one so only the failing one reports an error.
